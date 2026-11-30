@@ -1,0 +1,182 @@
+"""End-to-end recovery on synthetic Go executables in every container format and pclntab layout."""
+
+import struct
+
+import pytest
+
+from go_recover.core.errors import AnalysisCancelled
+from go_recover.core.image import MemoryImage, Region
+from go_recover.core.pclntab import PclnVersion
+from go_recover.core.recover import RecoverOptions, SectionHint, analyze_file, analyze_image, load_pclntab
+from go_recover.core.types import Kind
+from gofixtures import INFO_END, INFO_START, SAMPLE_MODINFO, synthetic_go
+
+CASES = [(fmt, version, ptrsize, big) for fmt in ("elf", "pe", "macho") for version in ("1.2", "1.16", "1.18", "1.20")
+         for ptrsize, big in ((8, False), (4, False), (8, True)) if not (big and fmt != "elf")]
+
+
+@pytest.mark.parametrize("fmt, version, ptrsize, big", CASES)
+def test_everything_is_recovered(fmt, version, ptrsize, big):
+    go = synthetic_go(fmt, version, ptrsize=ptrsize, big_endian=big)
+    meta = analyze_file(go.data)
+    assert meta.is_go and meta.warnings == ()
+    assert meta.go_version == go.go_version and meta.go_version_source == "build info"
+    assert meta.pclntab_address == go.pclntab and meta.pclntab_version is PclnVersion.parse(version)
+    assert (meta.ptrsize, meta.big_endian, meta.quantum) == (ptrsize, big, 1)
+    assert [(f.address, f.end, f.name) for f in meta.functions] == [(f.entry, f.entry + f.size, f.name)
+                                                                    for f in go.funcs]
+    assert [(f.file, f.line) for f in meta.functions] == [(f.lines[0][1], f.lines[0][2]) for f in go.funcs]
+    assert meta.moduledata.address == go.moduledata and meta.moduledata.layout == go.layout
+    assert meta.text_start == (go.text if version in ("1.18", "1.20") else None)
+    if version in ("1.18", "1.20"):
+        assert meta.text_start_source == "moduledata"
+    types = meta.type_map()
+    assert types[go.types["main.Node"]].kind == Kind.Struct
+    assert {t.name for t in meta.types} >= {"main.Point", "main.Node", "*main.Node", "main.Stringer", "int"}
+    point = types[go.types["main.Point"]]
+    assert [f.name for f in point.fields] == ["X", "Y", "Name", "Ok", "Tags"]
+    assert point.methods[0].tfn == go.text + 0x120
+    assert len(meta.itabs) == 1
+    itab = meta.itabs[0]
+    assert (itab.interface, itab.type, itab.functions) == (go.types["main.Stringer"], go.types["*main.Point"],
+                                                           (go.text + 0xE0,))
+    info = meta.buildinfo
+    assert info.module_path == "example.com/hello" and len(info.deps) == 2 and info.settings["GOOS"] == "linux"
+    assert meta.buildinfo_address == go.buildinfo
+    assert meta.pclntab.find(go.funcs[2].entry).name == "main.main"
+
+
+@pytest.mark.parametrize("fmt", ["elf", "macho", "pe"])
+def test_without_section_names_everything_is_found_by_scanning(fmt):
+    go = synthetic_go(fmt, "1.20", section_names=False)
+    meta = analyze_file(go.data)
+    assert meta.pclntab_address == go.pclntab and meta.moduledata.address == go.moduledata
+    assert len(meta.functions) == 4 and meta.buildinfo_address == go.buildinfo
+
+
+def test_image_without_sections_or_container():
+    go = synthetic_go("elf", "1.18")
+    meta = analyze_file(go.data)
+    image = MemoryImage([Region(s.addr, s.data, writable="w" in s.flags, executable="x" in s.flags)
+                         for s in go.sections])
+    again = analyze_image(image)
+    assert [f.name for f in again.functions] == [f.name for f in meta.functions]
+    assert again.type_map().keys() == meta.type_map().keys()
+
+
+def test_raw_data_that_is_not_a_container():
+    go = synthetic_go("elf", "1.2")
+    pcl = next(s for s in go.sections if s.addr == go.pclntab)
+    meta = analyze_file(b"\x00" * 64 + pcl.data)  # 1.2 tables hold absolute pcs
+    assert [f.name for f in meta.functions] == [f.name for f in go.funcs]
+    assert meta.moduledata is None and "runtime.firstmoduledata not found" in " ".join(meta.warnings)
+
+
+def test_go126_table_without_moduledata_uses_the_text_section():
+    go = synthetic_go("elf", "1.20")
+    image = MemoryImage([Region(s.addr, s.data) for s in go.sections if s.addr != go.moduledata & ~0xFFF])
+    hints = [SectionHint(".text", go.text, go.text + 0x200)]
+    meta = analyze_image(image, sections=hints)
+    assert meta.moduledata is None and meta.text_start == go.text and meta.text_start_source == "section"
+    assert [f.address for f in meta.functions] == [f.entry for f in go.funcs]
+    bare = analyze_image(image)
+    assert bare.text_start == 0 and bare.functions[0].address == 0
+    assert any("offsets" in w for w in bare.warnings)
+
+
+def test_version_from_runtime_buildversion_and_modinfo_framing():
+    """Binaries whose build info header was removed (seen in the wild) still give version and modules."""
+    go = synthetic_go("elf", "1.20", with_buildinfo=False)
+    data_region = next(s for s in go.sections if s.addr == go.moduledata & ~0xFFF)
+    extra_at = data_region.addr + len(data_region.data)
+    version = b"go1.26.1"
+    blob = bytearray(struct.pack("<QQ", extra_at + 16, len(version)) + version + bytes(8))
+    blob += INFO_START + SAMPLE_MODINFO.encode() + INFO_END
+    image = MemoryImage([Region(s.addr, s.data, writable="w" in s.flags) for s in go.sections]
+                        + [Region(extra_at, bytes(blob), writable=True)])
+    meta = analyze_image(image)
+    assert meta.go_version == "go1.26.1" and meta.go_version_source == "runtime.buildVersion"
+    assert meta.buildinfo is not None and meta.buildinfo.module_path == "example.com/hello"
+    assert meta.buildinfo_address is None and meta.buildinfo.offset is None
+    assert any("framing" in w for w in meta.warnings)
+    assert len(meta.types) > 10
+
+
+def test_unknown_go_version_uses_layout_detection():
+    go = synthetic_go("elf", "1.16", go_version="go1.17.13", with_buildinfo=False)
+    meta = analyze_file(go.data)
+    assert meta.go_version is None and meta.type_layout.varint_names and meta.type_layout.shifted_field_offsets
+    point = meta.type_map()[go.types["main.Point"]]
+    assert [f.offset for f in point.fields] == [0, 8, 16, 32, 36]
+    go18 = synthetic_go("elf", "1.18", go_version="go1.18.10", with_buildinfo=False)
+    meta = analyze_file(go18.data)
+    assert meta.type_layout.shifted_field_offsets  # Go 1.18 still shifts struct field offsets
+
+
+def test_not_go():
+    meta = analyze_file(b"\x7fELF" + bytes(100))
+    assert not meta.is_go and meta.functions == () and "no pclntab found" in meta.warnings
+    meta = analyze_image(MemoryImage([Region(0x1000, bytes(4096))]))
+    assert not meta.is_go and meta.go_version is None and meta.ptrsize is None
+
+
+def test_options_progress_and_cancellation():
+    go = synthetic_go("elf", "1.20")
+    steps = []
+    meta = analyze_file(go.data, options=RecoverOptions(types=False, entry_positions=False, buildinfo=False),
+                        progress=steps.append)
+    assert meta.types == () and meta.buildinfo is None and meta.functions[0].file is None
+    assert steps and all(isinstance(s, str) for s in steps)
+    assert analyze_file(go.data, options=RecoverOptions(functions=False)).functions == ()
+    assert analyze_file(go.data, options=RecoverOptions(itabs=False)).itabs == ()
+    with pytest.raises(AnalysisCancelled):
+        analyze_file(go.data, should_cancel=lambda: True)
+
+
+def test_metadata_records_whether_entry_positions_were_decoded():
+    go = synthetic_go("elf", "1.20")
+    full = analyze_file(go.data)
+    assert full.entry_positions and all(f.file and f.line for f in full.functions)
+    bare = analyze_file(go.data, options=RecoverOptions(entry_positions=False))
+    # the same functions, but without their source positions, and the metadata says so
+    assert not bare.entry_positions and [f.name for f in bare.functions] == [f.name for f in full.functions]
+    assert all(f.file is None and f.line is None for f in bare.functions)
+    # no functions decoded: no positions either
+    assert not analyze_file(go.data, options=RecoverOptions(functions=False)).entry_positions
+    assert not analyze_file(b"\x00" * 64).functions  # nothing found: the flag only reflects what was asked
+    assert analyze_file(b"\x00" * 64).entry_positions
+
+
+def test_corrupt_type_region_and_links_degrade_with_warnings():
+    go = synthetic_go("elf", "1.20")
+    regions = []
+    for s in go.sections:
+        data = s.data
+        if s.addr == go.types_base:
+            data = bytes(len(data))  # wipe every type descriptor
+        regions.append(Region(s.addr, data, writable="w" in s.flags))
+    meta = analyze_image(MemoryImage(regions))
+    assert meta.types == () and len(meta.functions) == 4
+    assert any("could not be decoded" in w for w in meta.warnings)
+
+
+def test_load_pclntab():
+    go = synthetic_go("macho", "1.20")
+    from go_recover.core.binfmt import parse_container
+    container = parse_container(go.data)
+    image = container.memory_image(go.data)
+    hints = [SectionHint(s.name, s.addr, s.end) for s in container.sections]
+    tab, md, warnings = load_pclntab(image, hints)
+    assert tab.find(go.funcs[2].entry).name == "main.main" and md.address == go.moduledata and warnings == []
+    tab, md, warnings = load_pclntab(MemoryImage([Region(0, bytes(64))]))
+    assert tab is None and warnings[0] == "no pclntab found"
+
+
+def test_hinted_section_that_is_not_a_pclntab_is_reported():
+    go = synthetic_go("elf", "1.20")
+    image = analyze_file(go.data)
+    hints = [SectionHint(".gopclntab", go.types_base, go.types_base + 16)]
+    regions = [Region(s.addr, s.data) for s in go.sections]
+    meta = analyze_image(MemoryImage(regions), sections=hints)
+    assert meta.pclntab_address == go.pclntab and image.pclntab_address == go.pclntab
+    assert any("named like a pclntab" in w for w in meta.warnings)

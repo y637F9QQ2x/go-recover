@@ -1,0 +1,530 @@
+"""Type descriptors: abi.Type layouts of every kind, names, uncommon methods, itabs and layout detection."""
+
+import struct
+
+import pytest
+
+from go_recover.core.errors import AnalysisCancelled, LimitError, ParseError
+from go_recover.core.image import MemoryImage, Region
+from go_recover.core.types import (GoField, GoIMethod, GoMethod, Kind, TypeContext, TypeLayout, collect_types,
+                                   detect_type_layout, header_size, parse_itab, parse_name, parse_type,
+                                   parse_typelinks, uncommon_offset)
+from gofixtures import TypeBlob, sample_types
+
+BASE = 0x460000
+TEXT = 0x401000
+
+
+def _ctx(blob: TypeBlob, layout=None) -> TypeContext:
+    layout = layout or TypeLayout(blob.varint_names, blob.shifted, blob.swiss)
+    return TypeContext(blob.bytes(), blob.base, 0, blob.ptrsize, blob.order == "big", layout, TEXT)
+
+
+def _blob(ptrsize=8, big=False, minor=26):
+    blob = TypeBlob(BASE, ptrsize=ptrsize, big_endian=big, varint_names=minor >= 17, shifted_offsets=minor <= 18,
+                    swiss_maps=minor >= 24)
+    return blob, sample_types(blob, TEXT)
+
+
+def test_kind_values_match_reflect():
+    assert [k.value for k in Kind] == list(range(27))
+    assert Kind.Struct == 25 and Kind.UnsafePointer == 26 and Kind.Pointer == 22 and Kind.Map == 21
+    assert Kind.Int16.category == "Int" and Kind.Uintptr.category == "Uint" and Kind.Float32.category == "Float"
+    assert Kind.Complex128.category == "Complex" and Kind.Struct.category == "Struct"
+
+
+def test_sizes_of_abi_structs():
+    """unsafe.Sizeof of abi.Type and the kind-specific structs (64-bit / 32-bit)."""
+    assert header_size(8) == 48 and header_size(4) == 32
+    expected = {Kind.Struct: (80, 48), Kind.Interface: (80, 48), Kind.Pointer: (56, 36), Kind.Slice: (56, 36),
+                Kind.Func: (56, 36), Kind.Array: (72, 44), Kind.Chan: (64, 40), Kind.Int: (48, 32),
+                Kind.String: (48, 32)}
+    for kind, (size64, size32) in expected.items():
+        assert uncommon_offset(kind, 8) == size64 and uncommon_offset(kind, 4) == size32
+    assert uncommon_offset(Kind.Map, 8, swiss_maps=True) == 112 and uncommon_offset(Kind.Map, 4, True) == 64
+    assert uncommon_offset(Kind.Map, 8, swiss_maps=False) == 88 and uncommon_offset(Kind.Map, 4, False) == 56
+
+
+@pytest.mark.parametrize("ptrsize, big, minor", [(8, False, 26), (4, False, 26), (8, True, 22), (8, False, 18),
+                                                 (4, True, 16), (8, False, 21)])
+def test_sample_program_types(ptrsize, big, minor):
+    blob, t = _blob(ptrsize, big, minor)
+    ctx = _ctx(blob)
+    p = ptrsize
+
+    def parse(name):
+        return parse_type(blob.bytes(), t[name] - BASE, ptrsize, base=BASE, big_endian=big, layout=ctx.layout,
+                          text_base=TEXT)
+
+    integer = parse("int")
+    assert integer.kind == Kind.Int and integer.size == p and integer.name == "int" and integer.named
+    assert parse("string").size == 2 * p and parse("bool").kind == Kind.Bool
+    celsius = parse("main.Celsius")
+    assert celsius.kind == Kind.Float64 and celsius.pkg_path == "main" and celsius.has_uncommon
+    pointer = parse("*main.Point")
+    assert pointer.kind == Kind.Pointer and pointer.elem == t["main.Point"] and pointer.size == p
+    assert parse("[]uint8").elem == t["uint8"]
+    array = parse("[4]int32")
+    assert array.length == 4 and array.elem == t["int32"] and array.size == 16 and array.slice_type is None
+    func = parse("func(int) string")
+    assert func.params == (t["int"],) and func.results == (t["string"],) and not func.variadic
+    variadic = parse("func(...int)")
+    assert variadic.variadic and variadic.params == (t["[]uint8"],) and variadic.results == ()
+    iface = parse("main.Stringer")
+    assert iface.kind == Kind.Interface and iface.pkg_path == "main"
+    assert iface.imethods == (GoIMethod("String", t["func(int) string"], True),)
+    assert parse("interface {}").imethods == () and not parse("interface {}").named
+    mapping = parse("map[string]int")
+    assert mapping.key == t["string"] and mapping.elem == t["int"]
+    chan = parse("chan int")
+    assert chan.elem == t["int"] and chan.chan_dir == 3
+    point = parse("main.Point")
+    tags_off = 4 * p + 4
+    assert point.kind == Kind.Struct and point.size == (tags_off + 16 + p - 1) // p * p
+    assert point.fields == (GoField("X", t["int"], 0, False, "", True), GoField("Y", t["int"], p, False, "", True),
+                            GoField("Name", t["string"], 2 * p, False, 'json:"name"', True),
+                            GoField("Ok", t["bool"], 4 * p, False, "", True),
+                            GoField("Tags", t["[4]int32"], tags_off, False, "", True))
+    assert point.methods == (GoMethod("String", None, TEXT + 0x100, TEXT + 0x120, True),
+                             GoMethod("scale", None, None, TEXT + 0x140, False))
+    assert point.pkg_path == "main"
+    node = parse("main.Node")
+    assert [f.name for f in node.fields] == ["Value", "Next", "Point", "Iface", "M"]
+    assert [f.embedded for f in node.fields] == [False, False, True, False, False]
+    assert node.fields[1].type_addr == t["*main.Node"]
+    assert parse("*main.Node").elem == t["main.Node"]
+    assert set(node.references) >= {t["int"], t["*main.Node"], t["main.Point"], t["main.Stringer"]}
+
+
+def test_collect_types_follows_references_and_cycles():
+    blob, t = _blob()
+    found = collect_types(_ctx(blob), [t["*main.Node"], t["*main.Node"], 0])
+    names = {x.name for x in found.types.values()}
+    assert {"*main.Node", "main.Node", "main.Point", "int", "string", "bool", "[4]int32", "int32",
+            "main.Stringer", "func(int) string", "map[string]int"} <= names
+    assert "*main.Point" not in names  # nothing reachable from *main.Node refers to it
+    assert not found.errors and not found.truncated
+    limited = collect_types(_ctx(blob), [t["*main.Node"]], max_types=3)
+    assert len(limited.types) == 3 and limited.truncated
+    broken = collect_types(_ctx(blob), [BASE + 1, BASE - 0x100, t["int"]])
+    assert set(broken.types) == {t["int"]} and set(broken.errors) == {BASE + 1, BASE - 0x100}
+
+
+def test_collect_types_can_be_cancelled():
+    blob = TypeBlob(BASE)
+    roots = [blob.basic("Int", 8, f"main.T{i}") for i in range(1100)]
+    with pytest.raises(AnalysisCancelled):
+        collect_types(_ctx(blob), roots, should_cancel=lambda: True)
+
+
+def test_extra_star_names():
+    blob = TypeBlob(BASE)
+    inner = blob.basic("Int", 8, "main.I")
+    ptr = blob.pointer(inner, "*main.I", extra_star=True)
+    parsed = parse_type(blob.bytes(), ptr - BASE, 8, base=BASE)
+    assert parsed.name == "*main.I"
+    raw = blob.bytes()
+    str_off = struct.unpack_from("<i", raw, ptr - BASE + 40)[0]
+    assert parse_name(raw, str_off).name == "**main.I"
+
+
+def test_legacy_names_and_shifted_offsets():
+    blob, t = _blob(8, False, 16)  # Go 1.16: big-endian uint16 name lengths, offsetAnon fields
+    legacy = TypeLayout(varint_names=False, shifted_field_offsets=True, swiss_maps=False)
+    node = parse_type(blob.bytes(), t["main.Node"] - BASE, 8, base=BASE, layout=legacy)
+    assert [f.offset for f in node.fields] == [0, 8, 16, 16 + 56, 16 + 56 + 16]
+    assert [f.embedded for f in node.fields] == [False, False, True, False, False]
+    with pytest.raises(ParseError):
+        parse_type(blob.bytes(), t["main.Node"] - BASE, 8, base=BASE, layout=TypeLayout())
+
+
+def test_layout_detection_votes():
+    for minor, expected in ((16, (False, True)), (17, (True, True)), (19, (True, False)), (26, (True, False))):
+        blob, t = _blob(8, False, minor)
+        start = TypeContext(blob.bytes(), BASE, 0, 8, False, TypeLayout(True, False, None), TEXT)
+        roots = [t["*main.Node"], t["*main.Point"], t["main.Point"], t["main.Node"], t["int"], t["string"]]
+        layout = detect_type_layout(start, roots)
+        assert (layout.varint_names, layout.shifted_field_offsets) == expected, minor
+        kept = detect_type_layout(start, roots, name_encoding_known=True, field_encoding_known=True)
+        assert kept == start.layout
+
+
+def test_unknown_map_layout_tries_both():
+    for swiss in (True, False):
+        blob = TypeBlob(BASE, swiss_maps=swiss)
+        key = blob.basic("String", 16, "string")
+        named = blob.map(key, key, "http.Header", named=True, methods=[("Get", -1, 0x10, 0x20)], pkgpath="net/http")
+        ctx = TypeContext(blob.bytes(), BASE, 0, 8, False, TypeLayout(swiss_maps=None), TEXT)
+        parsed = collect_types(ctx, [named]).types[named]
+        assert parsed.methods[0].name == "Get" and parsed.pkg_path == "net/http"
+        wrong = TypeContext(blob.bytes(), BASE, 0, 8, False, TypeLayout(swiss_maps=not swiss), TEXT)
+        result = collect_types(wrong, [named])
+        assert named not in result.types or result.types[named].methods != parsed.methods
+
+
+def test_names():
+    blob = TypeBlob(BASE)
+    off = blob.name("Field", tag='json:"f"', embedded=True, pkgpath_off=0x44)
+    name = parse_name(blob.bytes(), off)
+    assert (name.name, name.tag, name.exported, name.embedded, name.pkg_path_off) == ("Field", 'json:"f"', True,
+                                                                                     True, 0x44)
+    legacy = TypeBlob(BASE, varint_names=False)
+    off = legacy.name("x" * 300, tag="t")
+    assert parse_name(legacy.bytes(), off, varint_names=False).name == "x" * 300
+    with pytest.raises(ParseError):
+        parse_name(b"\x00\x05ab", 0)
+    with pytest.raises(LimitError):
+        parse_name(b"\x00\xff\xff\x03" + b"a" * 10, 0, max_len=100)
+    with pytest.raises(ParseError):
+        parse_name(b"\x00\x80\x80\x80\x80\x01", 0)  # length varint longer than 4 bytes
+    with pytest.raises(ParseError):
+        parse_name(b"\x04\x01a\x00", 0)  # pkgPath nameOff cut short
+    with pytest.raises(ParseError):
+        parse_name(b"", 0)
+
+
+def _corrupt(blob: TypeBlob, addr: int, rel: int, fmt: str, value) -> bytes:
+    raw = bytearray(blob.bytes())
+    struct.pack_into(fmt, raw, addr - BASE + rel, value)
+    return bytes(raw)
+
+
+@pytest.mark.parametrize("rel, fmt, value, message", [
+    (23, "<B", 0, "kind"), (23, "<B", 31, "kind"), (21, "<B", 3, "alignment"), (8, "<Q", 1 << 40, "ptrdata"),
+])
+def test_invalid_headers(rel, fmt, value, message):
+    blob, t = _blob()
+    raw = _corrupt(blob, t["main.Point"], rel, fmt, value)
+    with pytest.raises(ParseError, match=message):
+        parse_type(raw, t["main.Point"] - BASE, 8, base=BASE)
+
+
+def test_invalid_kind_specific_data():
+    blob, t = _blob()
+    point = t["main.Point"]
+    with pytest.raises(ParseError, match="field slice"):
+        parse_type(_corrupt(blob, point, 48 + 16, "<Q", 1 << 40), point - BASE, 8, base=BASE)
+    with pytest.raises(ParseError, match="outside"):
+        parse_type(_corrupt(blob, point, 48 + 8, "<Q", 0x10), point - BASE, 8, base=BASE)
+    iface = t["main.Stringer"]
+    with pytest.raises(ParseError, match="method slice"):
+        parse_type(_corrupt(blob, iface, 48 + 16, "<Q", 7), iface - BASE, 8, base=BASE)
+    # uncommon: xcount > mcount
+    with pytest.raises(ParseError, match="uncommon"):
+        parse_type(_corrupt(blob, point, 80 + 6, "<H", 9), point - BASE, 8, base=BASE)
+    # a field offset beyond the struct size
+    fields_at = struct.unpack_from("<Q", blob.bytes(), point - BASE + 56)[0]
+    raw = bytearray(blob.bytes())
+    struct.pack_into("<Q", raw, fields_at - BASE + 16, 4096)
+    with pytest.raises(ParseError, match="outside its struct"):
+        parse_type(bytes(raw), point - BASE, 8, base=BASE)
+    with pytest.raises(ParseError):
+        parse_type(blob.bytes(), len(blob.bytes()) - 4, 8, base=BASE)
+    with pytest.raises(ValueError):
+        parse_type(blob.bytes(), 0, 2)
+
+
+def test_typelinks_and_itabs():
+    data = struct.pack("<3i", 16, -8, 0x100)
+    assert parse_typelinks(data, 0, 3) == [16, -8, 0x100]
+    assert parse_typelinks(struct.pack(">i", -2), 0, 1, big_endian=True) == [-2]
+    with pytest.raises(ParseError):
+        parse_typelinks(data, 0, 4)
+    with pytest.raises(LimitError):
+        parse_typelinks(data, 0, -1)
+    for ptrsize, legacy, fun_at in ((8, True, 24), (8, False, 24), (4, True, 16), (4, False, 12)):
+        order = "little"
+        raw = (0x1111).to_bytes(ptrsize, order) + (0x2222).to_bytes(ptrsize, order) + (0xABCD).to_bytes(4, order)
+        raw += bytes(fun_at - len(raw)) + (0x401000).to_bytes(ptrsize, order) + (0x401100).to_bytes(ptrsize, order)
+        image = MemoryImage([Region(0x9000, raw)], ptrsize=ptrsize)
+        itab = parse_itab(image, 0x9000, nmethods=2, legacy_layout=legacy)
+        assert (itab.interface, itab.type, itab.hash, itab.functions) == (0x1111, 0x2222, 0xABCD,
+                                                                          (0x401000, 0x401100))
+    with pytest.raises(ParseError):
+        parse_itab(MemoryImage([Region(0x9000, bytes(20))]), 0x9000, nmethods=4)
+    with pytest.raises(LimitError):
+        parse_itab(MemoryImage([Region(0x9000, bytes(20))]), 0x9000, nmethods=-1)
+
+
+def test_layout_for_versions():
+    assert TypeLayout.for_go_version(None) == TypeLayout()
+    assert TypeLayout.for_go_version((1, 16, 0)) == TypeLayout(False, True, False, True)
+    assert TypeLayout.for_go_version((1, 17, 0)) == TypeLayout(True, True, False, True)
+    assert TypeLayout.for_go_version((1, 19, 0)) == TypeLayout(True, False, False, True)
+    assert TypeLayout.for_go_version((1, 22, 0)) == TypeLayout(True, False, False, False)
+    # Go 1.24/1.25 may be built with GOEXPERIMENT=noswissmap: both map layouts are tried unless the build
+    # settings say which one was used; Go 1.26 only has swiss maps
+    assert TypeLayout.for_go_version((1, 24, 0)) == TypeLayout(True, False, None, False)
+    assert TypeLayout.for_go_version((1, 25, 3), ["noswissmap"]).swiss_maps is False
+    assert TypeLayout.for_go_version((1, 24, 1), ["aliastypeparams", "swissmap"]).swiss_maps is True
+    assert TypeLayout.for_go_version((1, 23, 0), ["swissmap"]).swiss_maps is None
+    assert TypeLayout.for_go_version((1, 23, 0)).swiss_maps is False
+    assert TypeLayout.for_go_version((1, 26, 0)) == TypeLayout(True, False, True, False)
+    assert TypeLayout.for_go_version((1, 26, 0), ["noswissmap"]).swiss_maps is True
+    # Go 1.27 widened the swiss MapType (KeysOff/KeyStride/ElemsOff/ElemStride replace SlotSize)
+    assert TypeLayout.for_go_version((1, 27, 4)) == TypeLayout(True, False, True, False, map_strides=True)
+    assert not TypeLayout.for_go_version((1, 26, 4)).map_strides
+    assert TypeLayout.for_go_version((2, 0, 0)) == TypeLayout(True, False, True, False, map_strides=True)
+
+
+def test_map_layouts_of_every_release():
+    """MapType: 4 pointers before the sizes (1.7-1.10 hmap, 1.14-1.23 hasher), 3 in 1.11-1.13, swiss from 1.24."""
+    assert uncommon_offset(Kind.Map, 8, False, False) == 80 and uncommon_offset(Kind.Map, 4, False, False) == 52
+    assert TypeLayout.for_go_version((1, 10)).map_hasher and TypeLayout.for_go_version((1, 14)).map_hasher
+    assert not TypeLayout.for_go_version((1, 11)).map_hasher and not TypeLayout.for_go_version((1, 13)).map_hasher
+    assert TypeLayout(swiss_maps=None, map_hasher=None).map_layouts() == ((True, True), (False, True),
+                                                                           (False, False))
+    assert TypeLayout(swiss_maps=False).map_layouts() == ((False, True),)
+    for hasher in (True, False):
+        blob = TypeBlob(BASE, swiss_maps=False, map_hasher=hasher)
+        key = blob.basic("String", 16, "string")
+        named = blob.map(key, key, "url.Values", named=True, methods=[("Get", -1, 0x10, 0x20)], pkgpath="net/url")
+        for layout in (TypeLayout(swiss_maps=False, map_hasher=hasher), TypeLayout(swiss_maps=None, map_hasher=None)):
+            parsed = collect_types(_ctx(blob, layout), [named]).types[named]
+            assert parsed.methods[0].name == "Get" and parsed.pkg_path == "net/url"
+        wrong = collect_types(_ctx(blob, TypeLayout(swiss_maps=False, map_hasher=not hasher)), [named])
+        assert named not in wrong.types or wrong.types[named].pkg_path != "net/url"
+
+
+def test_map_layout_votes():
+    from go_recover.core.types import detect_map_layout
+
+    for swiss, hasher in ((True, True), (False, True), (False, False)):
+        blob = TypeBlob(BASE, swiss_maps=swiss, map_hasher=hasher)
+        key = blob.basic("String", 16, "string")
+        maps = [blob.map(key, key, f"main.M{i}", named=True, methods=[("Get", -1, 0x10, 0x20)], pkgpath="main")
+                for i in range(3)]
+        plain = blob.map(key, key, "map[string]string")
+        ctx = _ctx(blob, TypeLayout(swiss_maps=None, map_hasher=None))
+        layout = detect_map_layout(ctx, [key, plain] + maps)
+        assert (layout.swiss_maps, layout.map_hasher) == (swiss, hasher)
+        assert detect_map_layout(ctx, [key, plain]) == ctx.layout  # nothing to vote with
+    fixed = _ctx(TypeBlob(BASE), TypeLayout())
+    assert detect_map_layout(fixed, [BASE]) is fixed.layout
+
+
+def test_go17_and_go18_struct_fields_and_uncommon():
+    """Go 1.7/1.8 store plain offsets and give embedded fields no name; Go 1.7 has an 8-byte uncommontype."""
+    from go_recover.core.types import short_type_name
+
+    for small in (True, False):
+        blob = TypeBlob(BASE, varint_names=False, small_uncommon=small, empty_embedded_names=True)
+        t = sample_types(blob, TEXT)
+        layout = TypeLayout.for_go_version((1, 7 if small else 8))
+        assert layout.small_uncommon is small and not layout.shifted_field_offsets
+        found = collect_types(_ctx(blob, layout), [t["*main.Node"], t["*main.Point"]]).types
+        node = found[t["main.Node"]]
+        assert [(f.name, f.offset, f.embedded) for f in node.fields][2] == ("Point", 16, True)
+        point = found[t["main.Point"]]
+        assert [m.name for m in point.methods] == ["String", "scale"] and point.methods[0].tfn == TEXT + 0x120
+    assert short_type_name("*example.com/x.T[a.B, c.D]") == "T[a.B, c.D]" and short_type_name("int") == "int"
+
+
+def test_embedded_name_of_a_broken_type_is_empty():
+    from go_recover.core.types import _embedded_name
+
+    blob = TypeBlob(BASE)
+    assert _embedded_name(_ctx(blob), BASE - 0x100) == ""
+
+
+def test_itab_layouts():
+    from go_recover.core.types import TypeLayout as TL
+
+    assert TL().itab_offsets(8) == (16, 24) and TL(legacy_itab=True).itab_offsets(4) == (8, 16)
+    assert TL(legacy_itab=False).itab_offsets(4) == (8, 12) and TL(legacy_itab=None).itab_offsets(4) == (8, 16)
+    assert TL(itab_link=True).itab_offsets(8) == (24, 32) and TL(itab_link=True, itab_hash=False).itab_offsets(8) == \
+        (None, 32)
+    for layout, raw_fun in ((TL(itab_link=True, itab_hash=True), 32), (TL(itab_link=True, itab_hash=False), 32)):
+        raw = (0x1111).to_bytes(8, "little") + (0x2222).to_bytes(8, "little") + bytes(8)
+        raw += (0xABCD).to_bytes(4, "little") + bytes(raw_fun - 28) + (0x401000).to_bytes(8, "little")
+        itab = parse_itab(MemoryImage([Region(0x9000, raw)]), 0x9000, nmethods=1, layout=layout)
+        assert itab.functions == (0x401000,) and itab.hash == (0xABCD if layout.itab_hash else 0)
+    # 32-bit with an unknown padding: the zero word after the hash means Go 1.20-1.21 padding
+    padded = (0x1111).to_bytes(4, "little") + (0x2222).to_bytes(4, "little") + (7).to_bytes(4, "little") + bytes(4)
+    padded += (0x401000).to_bytes(4, "little")
+    image = MemoryImage([Region(0x9000, padded)], ptrsize=4)
+    assert parse_itab(image, 0x9000, nmethods=1, layout=TL(legacy_itab=None)).functions == (0x401000,)
+    unpadded = padded[:12] + (0x401000).to_bytes(4, "little")
+    image = MemoryImage([Region(0x9000, unpadded)], ptrsize=4)
+    assert parse_itab(image, 0x9000, nmethods=1, layout=TL(legacy_itab=None)).functions == (0x401000,)
+
+
+def test_descriptor_parts():
+    blob, t = _blob()
+    found = collect_types(_ctx(blob), list(t.values())).types
+    point = found[t["main.Point"]]
+    kinds = [what for what, _addr, _count in point.parts]
+    assert kinds == ["uncommon", "methods", "fields"]
+    uncommon = dict((w, (a, c)) for w, a, c in point.parts)
+    assert uncommon["uncommon"] == (t["main.Point"] + 80, 1) and uncommon["methods"][1] == 2
+    assert uncommon["fields"][1] == 5
+    assert [w for w, _a, _c in found[t["func(int) string"]].parts] == ["params"]
+    assert found[t["func(int) string"]].parts[0][2] == 2
+    assert [w for w, _a, _c in found[t["main.Stringer"]].parts] == ["uncommon", "imethods"]
+    assert found[t["int"]].parts == ()
+
+
+def test_valid_descriptor_and_sweep():
+    from go_recover.core.types import sweep_types, valid_descriptor
+
+    blob, t = _blob()
+    hidden = blob.struct("main.Hidden", 8, [("A", t["int"], 0)])
+    ctx = _ctx(blob)
+    assert valid_descriptor(ctx, hidden).name == "main.Hidden"
+    found = sweep_types(ctx)
+    assert hidden in found and set(t.values()) <= set(found)
+    assert sweep_types(ctx, max_types=3) == found[:3]
+    assert sweep_types(ctx, known=set(found)) == []
+    for bad in (BASE + 1, BASE - 0x100, BASE):
+        assert valid_descriptor(ctx, bad) is None
+    with pytest.raises(AnalysisCancelled):
+        sweep_types(TypeContext(bytes(70000 * 8 + 64), BASE, 0, 8, False, TypeLayout(), TEXT),
+                    should_cancel=lambda: True)
+
+
+@pytest.mark.parametrize("rel, fmt, value", [
+    (0, "<Q", 9),            # an int whose size is not the pointer size
+    (20, "<B", 0x80),        # an unknown tflag bit
+    (44, "<i", 1 << 28),     # ptrToThis outside the type region
+])
+def test_valid_descriptor_rejections(rel, fmt, value):
+    from go_recover.core.types import valid_descriptor
+
+    blob, t = _blob()
+    raw = bytearray(blob.bytes())
+    struct.pack_into(fmt, raw, t["int"] - BASE + rel, value)
+    ctx = TypeContext(bytes(raw), BASE, 0, 8, False, TypeLayout(), TEXT)
+    assert valid_descriptor(ctx, t["int"]) is None
+
+
+def test_valid_descriptor_needs_inside_references_and_a_name():
+    from go_recover.core.types import valid_descriptor
+
+    blob, t = _blob()
+    raw = bytearray(blob.bytes())
+    struct.pack_into("<Q", raw, t["*main.Point"] - BASE + 48, 0x10)  # elem outside the type region
+    assert valid_descriptor(TypeContext(bytes(raw), BASE, 0, 8, False, TypeLayout(), TEXT), t["*main.Point"]) is None
+    unnamed = TypeBlob(BASE)
+    empty = unnamed.basic("Int", 8, "")
+    assert valid_descriptor(_ctx(unnamed), empty) is None
+
+
+def test_pointers_into():
+    from go_recover.core.types import pointers_into
+
+    data = struct.pack("<5Q", 0x460010, 0x1, 0x460011, 0x460010, 0x470000)
+    assert pointers_into(data, 0x1000, 0x460000, 0x470000) == [0x460010]
+    assert pointers_into(b"\x00" * 3 + data, 0x1000 - 3, 0x460000, 0x470000) == [0x460010]
+    assert pointers_into(struct.pack(">2I", 0x460010, 0x460014), 0x2000, 0x460000, 0x470000, ptrsize=4,
+                         big_endian=True) == [0x460010, 0x460014]
+    assert pointers_into(b"", 0, 0, 10) == [] and pointers_into(data, 0x1000, 0x460000, 0x470000, limit=0) == []
+    with pytest.raises(ValueError):
+        pointers_into(data, 0, 0, 1, ptrsize=2)
+
+
+def test_collect_types_skips_known_types():
+    blob, t = _blob()
+    first = collect_types(_ctx(blob), [t["*main.Node"]])
+    again = collect_types(_ctx(blob), [t["*main.Point"]], skip=set(first.types))
+    assert set(again.types) == {t["*main.Point"]}  # main.Point itself is known already
+
+
+def test_method_text_offsets_through_a_text_map():
+    blob, t = _blob()
+    ctx = TypeContext(blob.bytes(), BASE, 0, 8, False, TypeLayout(), TEXT, lambda off: 0x900000 + off)
+    point = collect_types(ctx, [t["main.Point"]]).types[t["main.Point"]]
+    assert point.methods[0].tfn == 0x900000 + 0x120 and point.methods[1].ifn is None
+    assert ctx.with_layout(TypeLayout()).text_addr is ctx.text_addr
+
+
+# --------------------------------------------------------------------------- Go 1.27: walking the type region
+
+
+def _contiguous_blob(ptrsize=8, big=False):
+    """Go 1.27 type data whose descriptors lie back to back (the names were laid out by a first pass)."""
+    blob = TypeBlob(BASE, ptrsize=ptrsize, big_endian=big, map_strides=True)
+
+    def build():
+        t = sample_types(blob, TEXT)
+        t["main.Header"] = blob.map(t["string"], t["string"], "main.Header", named=True,
+                                    methods=[("Get", -1, 0x40, 0x60)], pkgpath="main")
+        return t
+
+    build()
+    start = blob.end
+    t = build()
+    layout = TypeLayout.for_go_version((1, 27, 4))
+    return blob, t, start, TypeContext(blob.bytes(), BASE, 0, ptrsize, big, layout, TEXT)
+
+
+def test_go127_map_type_is_wider():
+    assert uncommon_offset(Kind.Map, 8, True, map_strides=True) == 136
+    assert uncommon_offset(Kind.Map, 4, True, map_strides=True) == 76
+    assert uncommon_offset(Kind.Map, 8, True) == 112 and uncommon_offset(Kind.Map, 8, False, map_strides=True) == 88
+
+
+@pytest.mark.parametrize("ptrsize, big", [(8, False), (4, False), (8, True)])
+def test_walk_types_visits_every_descriptor_in_order(ptrsize, big):
+    from go_recover.core.types import descriptor_size, walk_types
+
+    blob, t, start, ctx = _contiguous_blob(ptrsize, big)
+    found, problem = walk_types(ctx, start, blob.end)
+    assert problem is None and found == sorted(t.values())
+    parsed = {addr: collect_types(ctx, [addr]).types[addr] for addr in found}
+    for addr, nxt in zip(found, found[1:]):
+        size = descriptor_size(parsed[addr], ptrsize, ctx.layout)
+        assert addr + size <= nxt < addr + size + ptrsize
+    header = parsed[t["main.Header"]]
+    assert header.methods[0].name == "Get" and header.pkg_path == "main"
+    few, problem = walk_types(ctx, start, blob.end, max_types=3)
+    assert few == found[:3] and "3 type descriptors" in problem
+
+
+def test_walk_types_stops_at_garbage_and_cancels():
+    from go_recover.core.types import walk_types
+
+    blob, _t, start, ctx = _contiguous_blob()
+    found, problem = walk_types(ctx, BASE + 8, blob.end)  # the names come first: not a descriptor
+    assert found == [] and "undecodable type descriptor" in problem
+    assert walk_types(ctx, start, start) == ([], None)
+    many = TypeBlob(BASE)
+    first = BASE
+    for _round in range(2):  # the second round reuses the names: its descriptors are contiguous
+        first = many.end
+        for i in range(1100):
+            many.basic("Int", 8, f"main.T{i}")
+    ctx = TypeContext(many.bytes(), BASE, 0, 8, False, TypeLayout.for_go_version((1, 27)), TEXT)
+    assert walk_types(ctx, first, many.end) == ([first + 48 * i for i in range(1100)], None)
+    with pytest.raises(AnalysisCancelled):
+        walk_types(ctx, first, many.end, should_cancel=lambda: True)
+
+
+@pytest.mark.parametrize("ptrsize", [8, 4])
+def test_walk_itabs(ptrsize):
+    from go_recover.core.types import walk_itabs
+
+    blob, t, _start, ctx = _contiguous_blob(ptrsize)
+    order = "little"
+    _hash_at, fun_at = ctx.layout.itab_offsets(ptrsize)
+
+    def itab(inter, typ, funs):
+        raw = inter.to_bytes(ptrsize, order) + typ.to_bytes(ptrsize, order) + (0x1234).to_bytes(4, order)
+        raw += bytes(fun_at - len(raw))
+        return raw + b"".join(f.to_bytes(ptrsize, order) for f in funs)
+
+    two = blob.interface("main.Pair", [("A", t["func(int) string"]), ("B", t["func(int) string"])])
+    ctx = TypeContext(blob.bytes(), BASE, 0, ptrsize, False, ctx.layout, TEXT)
+    itabs = (itab(t["main.Stringer"], t["*main.Point"], [TEXT + 0x100]) + itab(two, t["*main.Point"], [0])
+             + itab(two, t["*main.Node"], [TEXT + 0x10, TEXT + 0x20]))
+    at = 0x480000
+    image = MemoryImage([Region(BASE, blob.bytes()), Region(at, itabs + bytes(fun_at))], ptrsize=ptrsize)
+    found, problem = walk_itabs(image, ctx, at, len(itabs))
+    one = fun_at + ptrsize
+    assert problem is None and found == [at, at + one, at + 2 * one]
+    few, problem = walk_itabs(image, ctx, at, len(itabs), max_itabs=1)
+    assert few == [at] and "stopped after 1 itabs" in problem
+    bad, problem = walk_itabs(image, ctx, at, len(itabs) + fun_at + ptrsize)
+    assert bad == found and "undecodable itab" in problem
+    wrong = MemoryImage([Region(BASE, blob.bytes()), Region(at, itab(t["int"], t["int"], [1]))], ptrsize=ptrsize)
+    found, problem = walk_itabs(wrong, ctx, at, one)
+    assert found == [] and "not an interface" in problem
