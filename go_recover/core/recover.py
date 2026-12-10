@@ -25,9 +25,10 @@ Without a build info header the Go version is taken from the
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import (Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple)
+from typing import (Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple)
 
 from .arch import Arch
 from .binfmt import find_go_section, parse_container
@@ -65,6 +66,12 @@ MAX_VERSION_CANDIDATES = 256
 MAX_ITABS = 1 << 20
 MAX_PCLNTAB_CANDIDATES = 16
 MAX_EXTRA_ROOTS = 1 << 20
+#: Start positions one search for a Go version string covers.  Python's regex engine holds the GIL for a whole
+#: call, and ``GO_VERSION_PATTERN`` (optional ``devel`` prefix) is tried at every position, so a large region is
+#: searched in windows instead of in one call.
+VERSION_SEARCH_WINDOW = 1 << 20
+#: Longest match of ``GO_VERSION_PATTERN`` (``devel go1.123.123beta123``): what a search sees past its window.
+VERSION_MAX_LENGTH = 24
 _COVERAGE_SAMPLES = 64
 #: Function names whose address calibrates the text base of 1.18+ tables when moduledata is missing.
 CALIBRATION_SYMBOLS = ("runtime.text", "runtime.main", "main.main", "runtime.rt0_go", "runtime.goexit",
@@ -257,13 +264,33 @@ def _data_first(image: MemoryImage) -> List[Region]:
     return sorted(image.regions, key=lambda r: (r.executable, not r.writable, r.start))
 
 
+def _version_matches(data: bytes) -> Iterator["re.Match[bytes]"]:
+    """``GO_VERSION_PATTERN.finditer(data)``, from searches that each cover ``VERSION_SEARCH_WINDOW`` start
+    positions and see the longest match past them -- so a match starting in a window is found whole, exactly as
+    one search over the whole buffer finds it."""
+    size = len(data)
+    position = 0
+    while position < size:
+        window = position + VERSION_SEARCH_WINDOW
+        if window >= size:
+            yield from GO_VERSION_PATTERN.finditer(data, position)
+            return
+        resume = window
+        for match in GO_VERSION_PATTERN.finditer(data, position, window + VERSION_MAX_LENGTH):
+            if match.start() >= window:
+                break  # found again, whole, by the next window
+            yield match
+            resume = max(window, match.end())
+        position = resume
+
+
 def _find_build_version(image: MemoryImage) -> Optional[Tuple[str, int]]:
     """``runtime.buildVersion``: a ``go1.x`` string referenced by a Go string header in data."""
     candidates = 0
     regions = _data_first(image)
     headers = [r for r in regions if r.writable] or regions
     for region in regions:
-        for match in GO_VERSION_PATTERN.finditer(region.data):
+        for match in _version_matches(region.data):
             candidates += 1
             if candidates > MAX_VERSION_CANDIDATES:
                 return None

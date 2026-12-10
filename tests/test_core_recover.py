@@ -180,3 +180,44 @@ def test_hinted_section_that_is_not_a_pclntab_is_reported():
     meta = analyze_image(MemoryImage(regions), sections=hints)
     assert meta.pclntab_address == go.pclntab and image.pclntab_address == go.pclntab
     assert any("named like a pclntab" in w for w in meta.warnings)
+
+
+# ---------------------------------------------------------------------------- windowed version search
+
+
+def test_windowed_version_search_finds_what_one_search_finds(monkeypatch):
+    import random
+
+    from go_recover.core import recover
+    from go_recover.core.buildinfo import GO_VERSION_PATTERN
+
+    rng = random.Random(7)
+    pieces = [b"go1.", b"go2.", b"devel ", b"1", b"23", b"4567", b".", b"rc", b"beta", b"x", b"\x00", b"g", b"o"]
+    for window in (1, 2, 3, 5, 8, 24, 25, 64):
+        monkeypatch.setattr(recover, "VERSION_SEARCH_WINDOW", window)
+        for _ in range(300):
+            data = b"".join(rng.choice(pieces) for _ in range(rng.randrange(0, 40)))
+            got = [match.span() for match in recover._version_matches(data)]
+            assert got == [match.span() for match in GO_VERSION_PATTERN.finditer(data)], (window, data)
+
+
+def test_every_version_search_covers_one_window(monkeypatch):
+    from go_recover.core import recover
+
+    class Counting:
+        def __init__(self, real):
+            self.real = real
+            self.spans = []
+
+        def finditer(self, data, position=0, endpos=None):
+            end = len(data) if endpos is None else min(endpos, len(data))
+            self.spans.append(end - position)
+            return self.real.finditer(data, position, end)
+
+    counting = Counting(recover.GO_VERSION_PATTERN)
+    monkeypatch.setattr(recover, "GO_VERSION_PATTERN", counting)
+    monkeypatch.setattr(recover, "VERSION_SEARCH_WINDOW", 4096)
+    data = bytes(50_000) + b"devel go1.22.3rc1" + bytes(20_000)
+    assert [match.group() for match in recover._version_matches(data)] == [b"devel go1.22.3rc1"]
+    assert max(counting.spans) <= 4096 + recover.VERSION_MAX_LENGTH
+    assert recover.VERSION_MAX_LENGTH == len(b"devel go1.123.123beta123")
