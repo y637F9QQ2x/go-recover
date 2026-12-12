@@ -1,9 +1,10 @@
+import random
 import struct
 
 import pytest
 
-from go_recover.core.errors import ParseError
-from go_recover.core.reader import ByteReader
+from go_recover.core.errors import AnalysisCancelled, ParseError
+from go_recover.core.reader import ByteReader, find_all
 
 
 def test_little_and_big_endian_reads():
@@ -68,3 +69,42 @@ def test_construction():
         ByteReader(b"", ptrsize=2)
     with pytest.raises(ValueError):
         ByteReader(b"abcd").uint(0, 3)
+
+
+def _plain_find_loop(data, needle, start=0, end=None):
+    end = len(data) if end is None else end
+    hits = []
+    pos = data.find(needle, max(start, 0), end)
+    while pos >= 0:
+        hits.append(pos)
+        pos = data.find(needle, pos + 1, end)
+    return hits
+
+
+@pytest.mark.parametrize("window", [1, 2, 3, 4, 5, 7, 16, 1 << 20])
+def test_find_all_matches_a_plain_find_loop(window):
+    """Needles that straddle window boundaries are found whole, overlapping matches included."""
+    rng = random.Random(window)
+    for _ in range(400):
+        needle = rng.choice((b"ab", b"aba", b"\xff Go", b"x", b"aaaa"))
+        pieces = (b"a", b"b", b"ab", b"aba", b"\xff Go", b"x", b"\0")
+        data = b"".join(rng.choice(pieces) for _ in range(rng.randrange(0, 40)))
+        start = rng.randrange(-2, len(data) + 2)
+        end = rng.choice((None, rng.randrange(0, len(data) + 3)))
+        assert list(find_all(data, needle, start, end, window=window)) == _plain_find_loop(data, needle, start, end), \
+            (data, needle, start, end)
+    assert list(find_all(b"abc", b"", window=window)) == []
+
+
+def test_find_all_checks_between_windows():
+    checks = []
+    data = bytes(100) + b"needle" + bytes(100)
+    assert list(find_all(data, b"needle", window=10, check=lambda: checks.append(1))) == [100]
+    assert len(checks) == 19  # every window without a match, except the last one
+
+    def cancel():
+        raise AnalysisCancelled("stop")
+
+    with pytest.raises(AnalysisCancelled):
+        list(find_all(data, b"needle", window=10, check=cancel))
+    assert list(find_all(b"needle", b"needle", window=10, check=cancel)) == [0]  # one window: no check

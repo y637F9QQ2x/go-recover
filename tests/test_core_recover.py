@@ -1,15 +1,18 @@
 """End-to-end recovery on synthetic Go executables in every container format and pclntab layout."""
 
 import struct
+import time
 
 import pytest
 
+from go_recover.core.buildinfo import BUILDINFO_MAGIC
 from go_recover.core.errors import AnalysisCancelled
 from go_recover.core.image import MemoryImage, Region
 from go_recover.core.pclntab import PclnVersion
-from go_recover.core.recover import RecoverOptions, SectionHint, analyze_file, analyze_image, load_pclntab
-from go_recover.core.types import Kind
-from gofixtures import INFO_END, INFO_START, SAMPLE_MODINFO, synthetic_go
+from go_recover.core.recover import (MAX_WARNINGS, RecoverOptions, SectionHint, analyze_file, analyze_image,
+                                     load_pclntab)
+from go_recover.core.types import MAX_TYPES, Kind
+from gofixtures import GO_MODULEDATA, INFO_END, INFO_START, SAMPLE_MODINFO, synthetic_go
 
 CASES = [(fmt, version, ptrsize, big) for fmt in ("elf", "pe", "macho") for version in ("1.2", "1.16", "1.18", "1.20")
          for ptrsize, big in ((8, False), (4, False), (8, True)) if not (big and fmt != "elf")]
@@ -221,3 +224,100 @@ def test_every_version_search_covers_one_window(monkeypatch):
     assert [match.group() for match in recover._version_matches(data)] == [b"devel go1.22.3rc1"]
     assert max(counting.spans) <= 4096 + recover.VERSION_MAX_LENGTH
     assert recover.VERSION_MAX_LENGTH == len(b"devel go1.123.123beta123")
+    checks = []
+    assert [m.group() for m in recover._version_matches(data, lambda: checks.append(1))] == [b"devel go1.22.3rc1"]
+    assert len(checks) == len(counting.spans) // 2 - 1  # once between two windows
+
+
+# ---------------------------------------------------------------------------- hostile inputs: bounded work
+
+
+def _flood():
+    """1 MiB of aligned build info headers that all fail to parse (pointer size 3), one every 32 bytes."""
+    return MemoryImage([Region(0x100000, (BUILDINFO_MAGIC + bytes([3, 0]) + bytes(16)) * ((1 << 20) // 32))])
+
+
+def test_bogus_build_info_headers_give_a_bounded_warning_list():
+    started = time.monotonic()
+    meta = analyze_image(_flood())
+    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    assert len(meta.warnings) == MAX_WARNINGS + 1
+    assert meta.warnings[0].startswith("build info at 0x100000 is unreadable")
+    # 32768 unreadable headers and "no pclntab found": all but the first 256 are only counted
+    assert meta.warnings[-1] == f"{32768 + 1 - MAX_WARNINGS} more warnings were suppressed"
+    _tab, _md, warnings = load_pclntab(_flood())
+    assert warnings == ["no pclntab found"]
+
+
+def test_the_build_info_scan_can_be_cancelled():
+    polls = []
+
+    def cancel_after_three_polls():
+        polls.append(1)
+        return len(polls) > 3
+
+    with pytest.raises(AnalysisCancelled) as info:
+        analyze_image(_flood(), should_cancel=cancel_after_three_polls)
+    assert any(entry.name == "_find_buildinfo" for entry in info.traceback)
+
+
+def _moduledata_word(layout, name):
+    """Word index of ``name`` in a moduledata of ``layout`` (from the independent field lists)."""
+    words = {"w": 1, "s": 3, "str": 2, "bv": 2, "u8": 1, "u8u8": 1}
+    index = 0
+    for field, kind in GO_MODULEDATA[layout]:
+        if field == name:
+            return index
+        index += words[kind]
+    raise KeyError(name)
+
+
+def test_typelinks_beyond_the_type_cap_are_clamped_with_a_warning():
+    go = synthetic_go("elf", "1.20")
+    data = next(s for s in go.sections if s.addr <= go.moduledata < s.addr + len(s.data))
+    at = go.moduledata - data.addr + 8 * _moduledata_word(go.layout, "typelinks")
+    ptr, length = struct.unpack_from("<QQ", data.data, at)
+    rodata = next(s for s in go.sections if s.addr <= ptr < s.addr + len(s.data))
+    links = rodata.data[ptr - rodata.addr:ptr - rodata.addr + 4 * length]
+    claimed = MAX_TYPES + 1
+    patched = bytearray(data.data)
+    struct.pack_into("<QQQ", patched, at, 0x1000000, claimed, claimed)  # every one of them mapped
+    regions = [Region(s.addr, bytes(patched) if s is data else s.data, writable="w" in s.flags,
+                      executable="x" in s.flags) for s in go.sections]
+    regions.append(Region(0x1000000, links + bytes(4 * claimed - len(links))))
+    meta = analyze_image(MemoryImage(regions))
+    assert len(meta.functions) == 4 and meta.moduledata.typelinks.len == claimed
+    assert f"moduledata.typelinks claims {claimed} entries; only the first {MAX_TYPES} are used" in meta.warnings
+    assert {"main.Point", "main.Node", "*main.Node"} <= {t.name for t in meta.types}
+
+
+def test_type_recovery_errors_keep_the_functions(monkeypatch):
+    from go_recover.core import recover
+    from go_recover.core.errors import LimitError
+
+    def broken(*args, **kwargs):
+        raise LimitError("typelinks of 1048577 entries")
+
+    monkeypatch.setattr(recover, "parse_typelinks", broken)
+    meta = analyze_file(synthetic_go("elf", "1.20").data)
+    assert len(meta.functions) == 4 and meta.types == ()
+    assert "type recovery failed: typelinks of 1048577 entries" in meta.warnings
+
+
+def test_the_go_version_search_can_be_cancelled():
+    go = synthetic_go("elf", "1.20", with_buildinfo=False)
+    data_region = next(s for s in go.sections if s.addr == go.moduledata & ~0xFFF)
+    extra_at = data_region.addr + len(data_region.data)
+    version = b"go1.26.1"
+    blob = struct.pack("<QQ", extra_at + 16, len(version)) + version + bytes(8)
+    image = MemoryImage([Region(s.addr, s.data, writable="w" in s.flags) for s in go.sections]
+                        + [Region(extra_at, blob, writable=True)])
+    seen = []
+
+    def should_cancel():  # true once the version search has started
+        return "Searching for the Go version string" in seen
+
+    with pytest.raises(AnalysisCancelled) as info:
+        analyze_image(image, progress=seen.append, should_cancel=should_cancel)
+    assert any(entry.name == "_find_build_version" for entry in info.traceback)
+    assert analyze_image(image).go_version == "go1.26.1"

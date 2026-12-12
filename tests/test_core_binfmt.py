@@ -1,12 +1,17 @@
 """ELF / PE / Mach-O section tables and locating Go's sections in them."""
 
+import bisect
+import random
 import struct
+import time
+import tracemalloc
 
 import pytest
 
-from go_recover.core.binfmt import find_go_section, parse_container
+from go_recover.core.binfmt import Container, Section, find_go_section, parse_container
 from go_recover.core.errors import LimitError, ParseError
-from gofixtures import FSection, elf_file, fat_file, macho_file, pe_file, synthetic_go
+from go_recover.core.image import MemoryImage, Region
+from gofixtures import FSection, elf_file, fat_file, macho_file, pe_file, rela_entries, synthetic_go
 
 
 def _elf_sections():
@@ -312,3 +317,150 @@ def test_fat_architecture_selection():
     with pytest.raises(ParseError, match="no riscv64 slice"):
         parse_container(data, arch="riscv64")
     assert parse_container(thin, arch="arm64").format == "macho"  # thin files ignore the selector
+
+
+# --------------------------------------------------------------------------- crafted headers
+
+
+def test_pe_section_names_with_unicode_digits_are_not_string_table_offsets():
+    """``"/\\u00b2"`` passes ``str.isdigit`` but not ``int``: the name is kept as it is."""
+    from go_recover.core.recover import analyze_file
+
+    sections = _pe_sections() + [FSection("/\u00b2", 0x406000, b"S" * 8, "r"), FSection("/1x", 0x407000, b"T", "r")]
+    data = pe_file(sections)
+    assert data.index(b"/\xc2\xb2") and struct.unpack_from("<I", data, 0x80 + 12)[0]  # a symbol table exists
+    names = [s.name for s in parse_container(data).sections]
+    assert "/\u00b2" in names and "/1x" in names and ".debug_gdb_scripts" in names
+    meta = analyze_file(data)  # the documented scripting entry point raises nothing
+    assert not meta.is_go
+
+
+def test_elf_rela_size_counts_only_the_bytes_that_exist():
+    sections, where, _p, _order = _relocated_sections()
+    relocs = [(where[0], 0x401010), (where[1], 0x408030)]
+    data = bytearray(elf_file(sections + [FSection(".rela.dyn", 0x409000, rela_entries(relocs), "r", sh_type=4)]))
+    shoff = struct.unpack_from("<Q", data, 40)[0]
+    struct.pack_into("<Q", data, shoff + 3 * 64 + 32, 0xFFFFFFFF000)  # .rela.dyn claims a huge sh_size
+    c = parse_container(bytes(data))
+    assert c.fixups[:2] == tuple(relocs)
+    assert c.memory_image(bytes(data)).ptr(where[0]) == 0x401010
+
+
+def test_short_macho_segment_commands_are_rejected():
+    data = bytearray(macho_file(_macho_sections()))
+    struct.pack_into("<I", data, 32 + 4, 16)  # LC_SEGMENT_64 with cmdsize 16 (it needs at least 72)
+    with pytest.raises(ParseError, match="too short"):
+        parse_container(bytes(data))
+    data32 = bytearray(macho_file([FSection(s.name, s.addr & 0xFFFFFFFF, s.data, s.flags, s.nobits_size, s.segment)
+                                   for s in _macho_sections()], is64=False, cputype=7))
+    struct.pack_into("<I", data32, 28 + 4, 48)  # LC_SEGMENT needs at least 56
+    with pytest.raises(ParseError, match="too short"):
+        parse_container(bytes(data32))
+
+
+# --------------------------------------------------------------------------- mapping and fixups: bounded work
+
+
+def _memory_image_reference(container, data):
+    """``Container.memory_image`` before it skipped covered bytes: every item copied and patched whole."""
+    regions = []
+    items = container.sections if any(s.file_size for s in container.sections) else container.segments
+    fixups = sorted(container.fixups)
+    order = "big" if container.big_endian else "little"
+    p = container.ptrsize
+    for item in items:
+        addr, offset, length = item.addr, item.offset + container.slice_offset, item.file_size
+        if length <= 0 or offset < 0 or offset >= len(data):
+            continue
+        chunk = bytes(data[offset:min(len(data), offset + length)])
+        first = bisect.bisect_left(fixups, (addr, -1))
+        if first < len(fixups) and fixups[first][0] < addr + len(chunk):
+            patched = bytearray(chunk)
+            for where, value in fixups[first:]:
+                pos = where - addr
+                if pos + p > len(patched):
+                    break
+                patched[pos:pos + p] = (value & ((1 << (8 * p)) - 1)).to_bytes(p, order)
+            chunk = bytes(patched)
+        regions.append(Region(addr, chunk, item.name, item.readable, item.writable, item.executable))
+    return MemoryImage(regions, ptrsize=p, big_endian=container.big_endian)
+
+
+def test_overlapping_sections_and_straddling_fixups_map_like_before():
+    rng = random.Random(42)
+    for _ in range(2000):
+        ptrsize, big = rng.choice((4, 8)), rng.random() < 0.5
+        data = rng.randbytes(rng.randrange(1, 200))
+        sections = tuple(Section(f"s{k}", 0x1000 + rng.randrange(0, 120), 0, rng.randrange(-1, len(data) + 3),
+                                 rng.randrange(0, 90), True, rng.random() < 0.5, rng.random() < 0.5)
+                         for k in range(rng.randrange(1, 7)))
+        fixups = tuple((0x1000 + rng.randrange(-10, 220), rng.getrandbits(64)) for _ in range(rng.randrange(0, 12)))
+        c = Container("elf", "", ptrsize, big, 0, 0, sections, (), fixups=fixups)
+        assert c.memory_image(data).regions == _memory_image_reference(c, data).regions
+
+
+def test_400_sections_covering_the_file_are_copied_once():
+    data = bytearray(elf_file([FSection(f".s{i}", 0x500000 + 0x100 * i, b"Q", "r") for i in range(400)]))
+    shoff = struct.unpack_from("<Q", data, 40)[0]
+    for i in range(1, 401):  # every ALLOC section maps the same file bytes at the same address
+        struct.pack_into("<QQQ", data, shoff + 64 * i + 16, 0x400000, 16, len(data) - 16)
+    data = bytes(data)
+    c = parse_container(data)
+    assert len(c.sections) == 400
+    tracemalloc.start()
+    try:
+        image = c.memory_image(data)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 4 * len(data)
+    assert image.regions == _memory_image_reference(c, data).regions and len(image.regions) == 1
+
+
+def test_sections_that_map_the_same_bytes_at_many_addresses_stop_at_a_copy_budget():
+    data = bytes(range(256)) * 4096  # 1 MiB
+    sections = tuple(Section(f"s{k}", 0x10000000 * (k + 1), len(data), 0, len(data)) for k in range(16))
+    image = Container("elf", "", 8, False, 0, 0, sections, ()).memory_image(data)
+    assert 2 <= len(image.regions) < 16 and image.size <= 2 * len(data) + (1 << 20)
+    assert image.read(0x10000000, 4) == b"\x00\x01\x02\x03"
+
+
+def _chained_macho(segments, page_count):
+    """A Mach-O whose ``segments`` segments all name one seg_info with ``page_size`` 0 and ``page_count`` pages."""
+    header_size, seg_cmd = 32, 72
+    commands = bytearray()
+    for i in range(segments):
+        commands += struct.pack("<II16sQQQQIIII", 0x19, seg_cmd, f"__S{i}".encode(), 0x100000000 + 0x1000 * i,
+                                0x1000, 0, 64, 7, 3, 0, 0)
+    fixups_at = header_size + len(commands) + 16
+    fixups_at += -fixups_at % 8
+    starts = struct.pack("<I", segments)
+    info_at = 4 + 4 * segments
+    info_at += -info_at % 8
+    starts += struct.pack("<I", info_at) * segments
+    starts += bytes(info_at - len(starts))
+    starts += struct.pack("<IHHQIH", 22 + 2 * page_count, 0, 2, 0, 0, page_count) + bytes(2 * page_count)
+    blob = struct.pack("<IIIIIII", 0, 32, 32 + len(starts), 32 + len(starts), 0, 1, 0) + bytes(4) + starts
+    commands += struct.pack("<IIII", 0x80000034, 16, fixups_at, len(blob))
+    head = struct.pack("<IiiIIIII", 0xFEEDFACF, 0x01000007, 3, 2, segments + 1, len(commands), 0, 0)
+    out = bytearray(head + commands)
+    out += bytes(fixups_at - len(out))
+    return bytes(out + blob)
+
+
+def test_chained_fixups_walk_each_seg_info_and_chain_once():
+    data = _chained_macho(4096, 0xFFFF)
+    started = time.monotonic()
+    c = parse_container(data)
+    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    assert len(c.segments) == 4096 and len(c.fixups) == 1 and c.fixups[0][0] == 0x100000000
+
+
+def test_chained_fixup_steps_are_capped(monkeypatch):
+    from go_recover.core import binfmt
+
+    go = synthetic_go("macho", "1.20", chained=2)
+    assert parse_container(go.data).fixups
+    monkeypatch.setattr(binfmt, "MAX_FIXUPS", 1)
+    with pytest.raises(LimitError, match="chained fixup steps"):
+        parse_container(go.data)

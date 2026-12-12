@@ -17,8 +17,9 @@ TESTS = sorted((ROOT / "tests").rglob("*.py"))
 LOCAL_NAMES = {PACKAGE.name} | {p.stem for p in SOURCES} | {"core"}
 STDLIB_FOR_CORE = {"__future__", "bisect", "collections", "contextlib", "dataclasses", "enum", "functools", "heapq",
                    "re", "struct", "typing"}
-FORBIDDEN_MODULES = {"subprocess", "socket", "urllib", "http", "ftplib", "smtplib", "telnetlib", "ctypes", "pickle",
-                     "marshal", "shelve", "requests", "multiprocessing", "webbrowser", "tomllib", "asyncio"}
+FORBIDDEN_MODULES = {"subprocess", "socket", "ssl", "urllib", "http", "ftplib", "smtplib", "telnetlib", "ctypes",
+                     "pickle", "marshal", "shelve", "requests", "multiprocessing", "webbrowser", "tomllib", "asyncio"}
+FORBIDDEN_OS_CALLS = {"system", "popen", "startfile", "fork", "remove", "unlink"}
 FORBIDDEN_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
 FORBIDDEN_TYPING = {"Self", "override", "TypeAliasType", "ReadOnly", "TypeIs"}
 POST_310_NODES = {"TryStar", "TypeAlias", "TypeVar", "ParamSpec", "TypeVarTuple"}
@@ -69,6 +70,18 @@ def test_package_internal_imports_are_relative(path):
             assert module.split(".")[0] not in LOCAL_NAMES, f"{path.name}: absolute import of {module}"
 
 
+@pytest.mark.parametrize("path", CORE, ids=lambda p: p.name)
+def test_core_does_no_file_io(path):
+    """The core works on bytes it is given: no open(), and no module that reaches the file system."""
+    tree = parse(path)
+    for _node, level, module in imports(tree):
+        if level == 0:
+            assert module.split(".")[0] not in {"io", "os", "pathlib", "shutil", "tempfile", "glob", "mmap"}, module
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            assert node.func.id != "open", f"{path.name} calls open()"
+
+
 def test_only_the_adapter_and_plugin_import_binaryninja():
     users = {p.name for p in SOURCES for _n, level, module in imports(parse(p))
              if level == 0 and module.split(".")[0] == "binaryninja"}
@@ -96,7 +109,7 @@ def test_no_dangerous_code(path):
             if isinstance(func, ast.Name):
                 assert func.id not in FORBIDDEN_CALLS, f"{path.name} calls {func.id}"
             if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-                assert not (func.value.id == "os" and func.attr in {"system", "popen", "startfile"})
+                assert not (func.value.id == "os" and func.attr in FORBIDDEN_OS_CALLS)
                 assert not (func.value.id == "os" and func.attr.startswith(("exec", "spawn")))
         if isinstance(node, ast.ImportFrom) and node.module == "typing":
             assert not {a.name for a in node.names} & FORBIDDEN_TYPING

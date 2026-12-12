@@ -5,20 +5,21 @@ The linker writes a 32-byte header that starts with ``"\\xff Go buildinf:"``
 inline strings).  Since Go 1.18 the Go version and module info follow the
 header as uvarint-length-prefixed strings; before, the header holds pointers
 to the ``runtime.buildVersion`` and ``runtime.modinfo`` Go strings.  The module
-info is framed by two 16-byte sentinels and uses the text format of
-``runtime/debug.BuildInfo.String`` (``path``/``mod``/``dep``/``=>``/``build``
-lines).  Parsing follows ``debug/buildinfo`` and ``debug.ParseBuildInfo``.
+info is framed by two 16-byte sentinels and is the line-based text that
+``go version -m`` prints (``path``/``mod``/``dep``/``=>``/``build`` records).
+The layouts are taken from the public Go documentation and sources; the code
+here is an independent implementation.
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field, replace
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from .errors import LimitError, ParseError
 from .image import MemoryImage
-from .reader import Buffer, ByteReader
+from .reader import Buffer, ByteReader, find_all
 from .varint import encode_uvarint, read_uvarint
 
 __all__ = [
@@ -56,6 +57,8 @@ MAX_VERSION_LEN = 1 << 10
 MAX_MODINFO_LEN = 1 << 24
 MAX_DEPS = 1 << 16
 MAX_SETTINGS = 1 << 12
+#: Every dependency may have a replacement line, plus the settings and a few path/mod/blank lines.
+MAX_MODINFO_LINES = 2 * MAX_DEPS + MAX_SETTINGS + 16
 #: A ``runtime.buildVersion`` string as found in binaries.
 GO_VERSION_PATTERN = re.compile(rb"(?:devel )?go[12]\.\d{1,3}(?:\.\d{1,3})?(?:(?:rc|beta)\d{1,3})?")
 _FLAG_BIG_ENDIAN = 0x1
@@ -122,7 +125,10 @@ _HEX = set("0123456789abcdefABCDEF")
 
 
 def go_unquote(text: str) -> str:
-    """``strconv.Unquote`` for double-quoted and back-quoted strings (``ValueError`` if invalid)."""
+    """The value of a Go string literal, interpreted or raw (``ValueError`` if invalid).
+
+    Follows the "String literals" section of the Go language specification.
+    """
     if len(text) < 2 or text[0] != text[-1] or text[0] not in '"`':
         raise ValueError("not a quoted string")
     body = text[1:-1]
@@ -176,7 +182,7 @@ def go_unquote(text: str) -> str:
 
 
 def go_quoted_prefix(text: str) -> str:
-    """``strconv.QuotedPrefix``: the leading quoted string of ``text`` (``ValueError`` if none)."""
+    """The Go string literal at the start of ``text`` (``ValueError`` if there is none)."""
     if not text or text[0] not in '"`':
         raise ValueError("no quoted prefix")
     if text[0] == "`":
@@ -201,7 +207,7 @@ def go_quoted_prefix(text: str) -> str:
 
 
 def go_quote(text: str) -> str:
-    """``strconv.Quote``-style double-quoted form of ``text`` (``go_unquote`` inverts it)."""
+    """``text`` as an interpreted Go string literal, non-printable characters escaped (see ``go_unquote``)."""
     out = ['"']
     for char in text:
         code = ord(char)
@@ -219,127 +225,176 @@ def go_quote(text: str) -> str:
     return "".join(out)
 
 
-def _quote_key(key: str) -> bool:
-    return not key or any(c in key for c in '= \t\r\n"`')
+#: Characters that make a build setting key or value a Go string literal in the module info text (an empty
+#: key is quoted too).  ``format_modinfo`` quotes exactly these, and ``parse_modinfo`` refuses them unquoted.
+_KEY_SPECIALS = frozenset('= \t\r\n"`')
+_VALUE_SPECIALS = frozenset(' \t\r\n"`')
+_QUOTES = '"`'
 
 
-def _quote_value(value: str) -> bool:
-    return any(c in value for c in ' \t\r\n"`')
+def _key_needs_quotes(key: str) -> bool:
+    return not key or not _KEY_SPECIALS.isdisjoint(key)
+
+
+def _value_needs_quotes(value: str) -> bool:
+    return not _VALUE_SPECIALS.isdisjoint(value)
 
 
 # ---------------------------------------------------------------------------- module info text
 
 
-def _module_line(elem: List[str], line_no: int) -> Module:
-    if len(elem) not in (2, 3):
-        raise ParseError(f"modinfo line {line_no}: expected 2 or 3 columns; got {len(elem)}")
-    return Module(path=elem[0], version=elem[1], sum=elem[2] if len(elem) == 3 else "")
+class _ModInfoReader:
+    """Collects the records of module info text, one complete line at a time."""
+
+    def __init__(self) -> None:
+        self.path = ""
+        self.main: Optional[Module] = None
+        self.deps: List[Module] = []
+        self.settings: List[Tuple[str, str]] = []
+        #: the module a following ``=>`` record replaces: "main", an index into ``deps``, or None
+        self.open: Optional[Union[str, int]] = None
+
+    def result(self) -> ModInfo:
+        return ModInfo(path=self.path, main=self.main, deps=tuple(self.deps), settings=tuple(self.settings))
+
+    def record(self, line: str, where: str) -> None:
+        keyword, tab, rest = line.partition("\t")
+        if not tab:
+            return  # a blank line, or text that is not a record
+        # other keywords (the "go" line of a full dump, records of later Go releases) are skipped
+        if keyword == "path":
+            self.path = rest
+        elif keyword == "mod":
+            self.main = _module_fields(rest, "module", where)
+            self.open = "main"
+        elif keyword == "dep":
+            if len(self.deps) >= MAX_DEPS:
+                raise LimitError(f"more than {MAX_DEPS} dependencies")
+            self.deps.append(_module_fields(rest, "dependency", where))
+            self.open = len(self.deps) - 1
+        elif keyword == "=>":
+            self._replacement(rest, where)
+        elif keyword == "build":
+            if len(self.settings) >= MAX_SETTINGS:
+                raise LimitError(f"more than {MAX_SETTINGS} build settings")
+            self.settings.append(_setting_fields(rest, where))
+
+    def _replacement(self, rest: str, where: str) -> None:
+        parts = rest.split("\t")
+        if len(parts) != 3:
+            raise ParseError(f"{where}: a replacement needs a path, a version and a checksum, "
+                             f"not {len(parts)} fields")
+        target = Module(path=parts[0], version=parts[1], sum=parts[2])
+        if self.open == "main" and self.main is not None:
+            self.main = replace(self.main, replace=target)
+        elif isinstance(self.open, int):
+            self.deps[self.open] = replace(self.deps[self.open], replace=target)
+        else:
+            raise ParseError(f"{where}: the replacement does not follow a module line")
+        self.open = None  # a module is replaced at most once
+
+
+def _module_fields(rest: str, what: str, where: str) -> Module:
+    parts = rest.split("\t")
+    if not 2 <= len(parts) <= 3:
+        raise ParseError(f"{where}: a {what} needs a path, a version and an optional checksum, "
+                         f"not {len(parts)} fields")
+    return Module(path=parts[0], version=parts[1], sum=parts[2] if len(parts) == 3 else "")
+
+
+def _setting_fields(body: str, where: str) -> Tuple[str, str]:
+    """``(key, value)`` of the ``key=value`` part of a ``build`` record."""
+    if not body:
+        raise ParseError(f"{where}: the build setting is empty (no '=')")
+    if body[0] in _QUOTES:
+        try:
+            literal = go_quoted_prefix(body)
+            key = go_unquote(literal)
+        except ValueError:
+            raise ParseError(f"{where}: the quoted build setting key is not a valid Go string literal") from None
+        rest = body[len(literal):]
+        if not rest:
+            raise ParseError(f"{where}: the build setting has no '=' after its quoted key")
+        if rest[0] != "=":
+            raise ParseError(f"{where}: unexpected character {rest[0]!r} after the quoted build setting key")
+        raw = rest[1:]
+    else:
+        equals = body.find("=")
+        if equals == 0:
+            raise ParseError(f"{where}: the build setting has no key before '='")
+        if equals < 0:
+            raise ParseError(f"{where}: the build setting has no '=' after its key")
+        key, raw = body[:equals], body[equals + 1:]
+        if _key_needs_quotes(key):
+            raise ParseError(f"{where}: the build setting key {key!r} must be quoted")
+    if raw[:1] and raw[0] in _QUOTES:
+        try:
+            return key, go_unquote(raw)
+        except ValueError:
+            raise ParseError(f"{where}: the quoted build setting value is not a valid Go string literal") from None
+    if _value_needs_quotes(raw):
+        raise ParseError(f"{where}: the build setting value {raw!r} must be quoted")
+    return key, raw
 
 
 def parse_modinfo(text: str) -> ModInfo:
-    """Port of ``debug.ParseBuildInfo`` (lines before the final newline; unknown lines are ignored)."""
-    path = ""
-    main: Optional[Module] = None
-    deps: List[Module] = []
-    settings: List[Tuple[str, str]] = []
-    last: Optional[int] = None  # -1: main module, >= 0: index into deps
-    line_no = 1
-    rest = text
-    while rest:
-        line, sep, rest = rest.partition("\n")
-        if not sep:
+    """Read module info text: the records ``go version -m`` prints, without the Go version.
+
+    Every complete line is one record: a keyword, a tab and tab-separated
+    fields.  ``path`` names the main package; ``mod`` (the main module) and
+    ``dep`` (a dependency) give a module path, a version and an optional
+    checksum; ``=>`` replaces the module of the closest ``mod``/``dep``
+    record before it with a path, a version and a checksum; ``build`` holds
+    one ``key=value`` build setting, whose key or value is a Go string
+    literal when it contains spaces, tabs, quotes or line breaks.  Other
+    records and text after the final line break are skipped.  Malformed
+    records raise :class:`ParseError` with their line number; more than
+    :data:`MAX_MODINFO_LINES` lines raise :class:`LimitError`.
+    """
+    reader = _ModInfoReader()
+    start = 0
+    number = 0
+    while True:
+        # one find per line: slicing off the rest of the text for every line would copy it again each time
+        end = text.find("\n", start)
+        if end < 0:
             break
-        if line.startswith("path\t"):
-            path = line[5:]
-        elif line.startswith("mod\t"):
-            main = _module_line(line[4:].split("\t"), line_no)
-            last = -1
-        elif line.startswith("dep\t"):
-            if len(deps) >= MAX_DEPS:
-                raise LimitError(f"more than {MAX_DEPS} dependencies")
-            deps.append(_module_line(line[4:].split("\t"), line_no))
-            last = len(deps) - 1
-        elif line.startswith("=>\t"):
-            elem = line[3:].split("\t")
-            if len(elem) != 3:
-                raise ParseError(f"modinfo line {line_no}: expected 3 columns for replacement; got {len(elem)}")
-            if last is None:
-                raise ParseError(f"modinfo line {line_no}: replacement with no module on previous line")
-            rep = Module(path=elem[0], version=elem[1], sum=elem[2])
-            if last == -1 and main is not None:
-                main = replace(main, replace=rep)
-            elif last >= 0:
-                deps[last] = replace(deps[last], replace=rep)
-            last = None
-        elif line.startswith("build\t"):
-            if len(settings) >= MAX_SETTINGS:
-                raise LimitError(f"more than {MAX_SETTINGS} build settings")
-            settings.append(_build_setting(line[6:], line_no))
-        line_no += 1
-    return ModInfo(path=path, main=main, deps=tuple(deps), settings=tuple(settings))
+        number += 1
+        if number > MAX_MODINFO_LINES:
+            raise LimitError(f"module info has more than {MAX_MODINFO_LINES} lines")
+        reader.record(text[start:end], f"modinfo line {number}")
+        start = end + 1
+    return reader.result()
 
 
-def _build_setting(kv: str, line_no: int) -> Tuple[str, str]:
-    where = f"modinfo line {line_no}"
-    if not kv:
-        raise ParseError(f"{where}: build line missing '='")
-    if kv[0] == "=":
-        raise ParseError(f"{where}: build line with missing key")
-    if kv[0] in '`"':
-        try:
-            raw_key = go_quoted_prefix(kv)
-            key = go_unquote(raw_key)
-        except ValueError:
-            raise ParseError(f"{where}: invalid quoted key in build line") from None
-        if len(kv) == len(raw_key):
-            raise ParseError(f"{where}: build line missing '=' after quoted key")
-        if kv[len(raw_key)] != "=":
-            raise ParseError(f"{where}: unexpected character after quoted key")
-        raw_value = kv[len(raw_key) + 1:]
-    else:
-        key, eq, raw_value = kv.partition("=")
-        if not eq:
-            raise ParseError(f"{where}: build line missing '=' after key")
-        if _quote_key(key):
-            raise ParseError(f"{where}: unquoted key {key!r} must be quoted")
-    value = ""
-    if raw_value:
-        if raw_value[0] in '`"':
-            try:
-                value = go_unquote(raw_value)
-            except ValueError:
-                raise ParseError(f"{where}: invalid quoted value in build line") from None
-        else:
-            value = raw_value
-            if _quote_value(value):
-                raise ParseError(f"{where}: unquoted value {value!r} must be quoted")
-    return key, value
+def _module_records(keyword: str, module: Module) -> List[str]:
+    """The lines of ``module``: one, or for a replaced module its line, the replacement and a blank line.
+
+    A replaced module is written without its own checksum.  The blank line
+    matches the text Go writes into binaries; :func:`parse_modinfo` skips it.
+    """
+    head = f"{keyword}\t{module.path}\t{module.version}"
+    if module.replace is None:
+        return [f"{head}\t{module.sum}"]
+    return [head, *_module_records("=>", module.replace), ""]
+
+
+def _setting_text(text: str, quoted: bool) -> str:
+    return go_quote(text) if quoted else text
 
 
 def format_modinfo(path: str = "", main: Optional[Module] = None, deps: Sequence[Module] = (),
                    settings: Sequence[Tuple[str, str]] = ()) -> str:
-    """Inverse of :func:`parse_modinfo` (``debug.BuildInfo.String`` without the ``go`` line)."""
-    out: List[str] = []
-    if path:
-        out.append(f"path\t{path}\n")
-
-    def module(word: str, mod: Module) -> None:
-        out.append(f"{word}\t{mod.path}\t{mod.version}")
-        if mod.replace is None:
-            out.append(f"\t{mod.sum}")
-        else:
-            out.append("\n")
-            module("=>", mod.replace)
-        out.append("\n")
-
+    """Module info text that :func:`parse_modinfo` reads back (the records of ``go version -m``, no Go version)."""
+    lines: List[str] = [f"path\t{path}"] if path else []
     if main is not None:
-        module("mod", main)
+        lines += _module_records("mod", main)
     for dep in deps:
-        module("dep", dep)
+        lines += _module_records("dep", dep)
     for key, value in settings:
-        out.append(f"build\t{go_quote(key) if _quote_key(key) else key}="
-                   f"{go_quote(value) if _quote_value(value) else value}\n")
-    return "".join(out)
+        lines.append(f"build\t{_setting_text(key, _key_needs_quotes(key))}="
+                     f"{_setting_text(value, _value_needs_quotes(value))}")
+    return "".join(line + "\n" for line in lines)
 
 
 def frame_modinfo(text: Union[str, bytes]) -> bytes:
@@ -349,15 +404,17 @@ def frame_modinfo(text: Union[str, bytes]) -> bytes:
 
 
 def strip_framing(mod: Union[bytes, str]) -> str:
-    """Remove the sentinels like ``debug/buildinfo``; returns ``""`` when the framing is absent.
+    """The module info text between the 16-byte start and end sentinels (``""`` when it is absent).
 
-    A ``str`` argument must be the ``surrogateescape`` decoding of the raw bytes
-    (the sentinels are not valid UTF-8).
+    The framed text always ends with a line break, so anything without one
+    between the sentinels holds no module info.  A ``str`` argument must be
+    the ``surrogateescape`` decoding of the raw bytes (the sentinels are not
+    valid UTF-8).
     """
     raw = mod.encode("utf-8", "surrogateescape") if isinstance(mod, str) else bytes(mod)
-    if len(raw) >= 33 and raw[-17] == 0x0A:
-        return raw[16:-16].decode("utf-8", "replace")
-    return ""
+    width = len(INFO_START)
+    body = raw[width:len(raw) - width] if len(raw) > 2 * width else b""
+    return body.decode("utf-8", "replace") if body.endswith(b"\n") else ""
 
 
 # ---------------------------------------------------------------------------- versions
@@ -379,27 +436,42 @@ def parse_go_version(text: Optional[str]) -> Optional[Tuple[int, int, int]]:
 # ---------------------------------------------------------------------------- blob location and parsing
 
 
-def find_buildinfo(data: Buffer, *, base: int = 0, start: int = 0) -> Optional[int]:
-    """Offset of the first 16-byte aligned build info header (``base`` is the address of ``data[0]``)."""
-    pos = data.find(BUILDINFO_MAGIC, max(start, 0))
-    while pos >= 0:
+def find_buildinfo(data: Buffer, *, base: int = 0, start: int = 0,
+                   check: Optional[Callable[[], None]] = None) -> Optional[int]:
+    """Offset of the first 16-byte aligned build info header (``base`` is the address of ``data[0]``).
+
+    The search runs in windows; ``check`` is called between them and may raise to stop it.
+    """
+    for pos in find_all(data, BUILDINFO_MAGIC, max(start, 0), check=check):
         if (base + pos) % ALIGN == 0 and pos + HEADER_SIZE <= len(data):
             return pos
-        pos = data.find(BUILDINFO_MAGIC, pos + 1)
     return None
 
 
-def find_modinfo(data: Buffer) -> Optional[Tuple[int, str]]:
-    """``(offset, text)`` of the first framed module info in ``data`` (for binaries without a header)."""
-    pos = data.find(INFO_START)
+def _first(data: Buffer, needle: bytes, start: int, check: Optional[Callable[[], None]]) -> int:
+    return next(find_all(data, needle, start, check=check), -1)
+
+
+def find_modinfo(data: Buffer, *, check: Optional[Callable[[], None]] = None) -> Optional[Tuple[int, str]]:
+    """``(offset, text)`` of the first framed module info in ``data`` (for binaries without a header).
+
+    ``absent_below`` remembers how far a failed search proved that no end
+    sentinel starts: later start sentinels lie further on, so their searches
+    resume there instead of scanning the same bytes again.
+    """
+    absent_below = 0
+    pos = _first(data, INFO_START, 0, check)
     while pos >= 0:
-        end = data.find(INFO_END, pos + 16, pos + 16 + MAX_MODINFO_LEN + 16)
-        if end >= pos + 16:
-            pos = data.rfind(INFO_START, pos, end)  # the start sentinel closest to the end one
+        lo, hi = pos + 16, pos + 16 + MAX_MODINFO_LEN + 16
+        end = data.find(INFO_END, max(lo, absent_below), hi)  # type: ignore[union-attr]
+        if end < 0:
+            absent_below = max(absent_below, min(hi, len(data)) - 15)
+        elif end >= pos + 16:
+            pos = data.rfind(INFO_START, pos, end)  # type: ignore[union-attr]  # the start closest to the end
             text = strip_framing(bytes(data[pos:end + 16]))
             if text or end == pos + 16:
                 return pos, text
-        pos = data.find(INFO_START, pos + 1)
+        pos = _first(data, INFO_START, pos + 1, check)
     return None
 
 
@@ -412,7 +484,7 @@ def _inline_string(data: Buffer, pos: int, max_len: int) -> Tuple[bytes, int]:
 
 
 def _pointer_string(image: MemoryImage, addr: int, ptrsize: int, big_endian: bool, max_len: int) -> bytes:
-    """``debug/buildinfo.readString``: the Go string whose header is at ``addr`` (``b""`` if unreadable)."""
+    """The Go string whose (pointer, length) header is at ``addr`` (``b""`` if unreadable)."""
     order = "big" if big_endian else "little"
     header = image.try_read(addr, 2 * ptrsize)
     if header is None:
@@ -445,8 +517,11 @@ def parse_buildinfo(data: Buffer, offset: Optional[int] = None, *, base: int = 0
     flags = data[offset + 15]
     big_endian = bool(flags & _FLAG_BIG_ENDIAN)
     inline = bool(flags & _FLAG_INLINE)
+    # the version comes first: a header without one is rejected before the (up to 16 MiB) module info is read
     if inline:
         version, pos = _inline_string(data, offset + HEADER_SIZE, MAX_VERSION_LEN)
+        if not version:
+            raise ParseError("build info has no Go version", offset)
         mod, _ = _inline_string(data, pos, MAX_MODINFO_LEN)
     else:
         if ptrsize not in (4, 8):
@@ -457,9 +532,9 @@ def parse_buildinfo(data: Buffer, offset: Optional[int] = None, *, base: int = 0
         version_ptr = int.from_bytes(bytes(data[offset + 16:offset + 16 + ptrsize]), order)
         mod_ptr = int.from_bytes(bytes(data[offset + 16 + ptrsize:offset + 16 + 2 * ptrsize]), order)
         version = _pointer_string(mem, version_ptr, ptrsize, big_endian, MAX_VERSION_LEN)
+        if not version:
+            raise ParseError("build info has no Go version", offset)
         mod = _pointer_string(mem, mod_ptr, ptrsize, big_endian, MAX_MODINFO_LEN)
-    if not version:
-        raise ParseError("build info has no Go version", offset)
     return buildinfo_from_strings(version.decode("utf-8", "replace"), mod, ptrsize=ptrsize, big_endian=big_endian,
                                   inline=inline, offset=offset)
 

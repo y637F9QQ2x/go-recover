@@ -16,12 +16,13 @@ from .core.names import (is_default_function_name, is_noreturn, itab_symbol, qua
                          type_symbol)
 from .core.pclntab import PclnVersion, SourceRange
 from .core.recover import CALIBRATION_SYMBOLS, GoMetadata, SectionHint
-from .core.report import COMMENT_PREFIX, metadata_summary, source_comment, strip_comment
+from .core.report import COMMENT_PREFIX, SUMMARY_FORMAT, metadata_summary, source_comment, strip_comment
 from .core.rtypes import RuntimeTypes, runtime_c_definitions
 
 __all__ = [
     "LOGGER_NAME",
     "MAX_LINE_COMMENTS",
+    "LEGACY_METADATA_KEYS",
     "METADATA_KEY",
     "AnnotateResult",
     "ApplyOptions",
@@ -38,14 +39,21 @@ __all__ = [
     "section_hints",
     "show_message",
     "show_report",
+    "store_summary",
+    "stored_summary",
     "ui_enabled",
+    "was_recovered",
     "view_arch",
     "view_reader",
     "view_symbols",
 ]
 
 LOGGER_NAME = "Go Metadata Recovery"
-METADATA_KEY = "go_recover"
+#: View metadata key of the recovery summary (versioned by its ``format`` field).
+METADATA_KEY = "go_recover.state"
+#: Keys earlier releases stored the same summary under.  They are still read when the current key is absent,
+#: and :func:`store_summary` moves such an entry to :data:`METADATA_KEY`, so no stored state is lost.
+LEGACY_METADATA_KEYS: Tuple[str, ...] = ("go_recover",)
 #: Hard cap on the bytes read from a view into the memory image.
 MAX_IMAGE_BYTES = 1 << 31
 #: Hard cap on the line comments one function gets from Annotate Source Lines.
@@ -107,18 +115,32 @@ def view_arch(bv) -> Tuple[int, bool]:
     return int(size), endianness == bn.Endianness.BigEndian
 
 
-def image_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES) -> MemoryImage:
-    """Read every segment of ``bv`` (the whole view when it has none) into a :class:`MemoryImage`."""
+def _data_length(segment) -> Optional[int]:
+    """The file-backed length of ``segment`` (``Segment.data_length``), ``None`` when unknown."""
+    value = getattr(segment, "data_length", None)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def image_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES, *, cancelled: Cancelled = None) -> MemoryImage:
+    """Read every segment of ``bv`` (the whole view when it has none) into a :class:`MemoryImage`.
+
+    Only the file-backed part of a segment is read: Go's metadata always lies
+    there, and the zero-filled tail can be made almost as large as the cap
+    by a tiny file.  ``cancelled`` is checked between segments.
+    """
     ptrsize, big_endian = view_arch(bv)
     regions: List[Region] = []
     total = 0
     segments = list(getattr(bv, "segments", None) or [])
     spans = [(s.start, s.end, bool(getattr(s, "readable", True)), bool(getattr(s, "writable", False)),
-              bool(getattr(s, "executable", False))) for s in segments]
+              bool(getattr(s, "executable", False)), _data_length(s)) for s in segments]
     if not spans:
-        spans = [(bv.start, bv.end, True, True, False)]
-    for start, end, readable, writable, executable in spans:
+        spans = [(bv.start, bv.end, True, True, False, None)]
+    for start, end, readable, writable, executable, data_length in spans:
+        _check_cancel(cancelled)
         length = end - start
+        if data_length is not None:
+            length = min(length, data_length)
         if length <= 0 or not readable:
             continue
         if total + length > max_bytes:
@@ -391,7 +413,8 @@ def _unique(name: str, used: Dict[str, int]) -> str:
     return name if count == 1 else f"{name}#{count}"
 
 
-def _apply_data_symbols(bv, meta: GoMetadata, summary: ApplySummary) -> None:
+def _apply_data_symbols(bv, meta: GoMetadata, summary: ApplySummary, cancelled: Cancelled = None,
+                        progress: Progress = None) -> None:
     version = meta.go_version_tuple
     modern = version is None or version[:2] >= (1, 20)
     if meta.pclntab_address is not None:
@@ -404,10 +427,18 @@ def _apply_data_symbols(bv, meta: GoMetadata, summary: ApplySummary) -> None:
     types = meta.type_map()
     used: Dict[str, int] = {}
     qualified = {t.address: qualified_type_name(t, types) for t in meta.types}
-    for t in meta.types:
+    for index, t in enumerate(meta.types):
+        if index % 4096 == 0 and index:
+            _check_cancel(cancelled)
+            if progress is not None:
+                progress(f"Naming type descriptors ({index}/{len(meta.types)})")
         if t.name:
             _data_symbol(bv, t.address, _unique(type_symbol(qualified[t.address], modern=modern), used), summary)
-    for itab in meta.itabs:
+    for index, itab in enumerate(meta.itabs):
+        if index % 4096 == 0 and index:
+            _check_cancel(cancelled)
+            if progress is not None:
+                progress(f"Naming itabs ({index}/{len(meta.itabs)})")
         if itab.type in qualified and itab.interface in qualified:
             name = itab_symbol(qualified[itab.type], qualified[itab.interface], modern=modern)
             _data_symbol(bv, itab.address, _unique(name, used), summary)
@@ -521,16 +552,20 @@ class _DataTyper:
         except Exception:
             return None
 
-    def define(self, addr: int, type_obj) -> None:
-        if type_obj is None:
-            return
-        if self.summary.data_vars + self.summary.data_vars_kept >= MAX_DATA_VARS:
-            return
+    def tick(self) -> None:
+        """Count one call into the view; every 4096 of them check for cancellation and report progress."""
         self.calls += 1
         if self.calls % 4096 == 0:
             _check_cancel(self.cancelled)
             if self.progress is not None:
                 self.progress(f"Typing runtime data ({self.calls} variables)")
+
+    def define(self, addr: int, type_obj) -> None:
+        if type_obj is None:
+            return
+        if self.summary.data_vars + self.summary.data_vars_kept >= MAX_DATA_VARS:
+            return
+        self.tick()
         try:
             existing = self.bv.get_data_var_at(addr)
             if existing is not None and not getattr(existing, "auto_discovered", True) and \
@@ -582,7 +617,7 @@ def _apply_runtime_types(bv, meta: GoMetadata, defs: Optional[CDefinitions], sum
                 typer.define(addr, typer.type_of("go_uncommontype"))
             elif what == "methods":
                 typer.define(addr, typer.type_of("go_method", count))
-                _method_refs(bv, t, addr, summary)
+                _method_refs(bv, t, addr, summary, typer)
             elif what == "fields":
                 typer.define(addr, typer.type_of("go_structfield", count))
             elif what == "imethods":
@@ -613,14 +648,20 @@ def _apply_runtime_types(bv, meta: GoMetadata, defs: Optional[CDefinitions], sum
                         _error(summary, f"could not add the itab reference to {target:#x}: {exc}")
 
 
-def _method_refs(bv, t, addr: int, summary: ApplySummary) -> None:
-    """Data references from each method record (its ifn/tfn text offsets) to the method's code."""
+def _method_refs(bv, t, addr: int, summary: ApplySummary, typer: Optional[_DataTyper] = None) -> None:
+    """Data references from each method record (its ifn/tfn text offsets) to the method's code.
+
+    Each reference counts as a call of ``typer`` (cancellation is checked every 4096 calls): types that share
+    one large method array would otherwise add tens of thousands of references each without a check.
+    """
     adder = getattr(bv, "add_user_data_ref", None)
     if not callable(adder):
         return
     for index, method in enumerate(t.methods):
         for slot, target in ((8, method.ifn), (12, method.tfn)):
             if target:
+                if typer is not None:
+                    typer.tick()
                 try:
                     adder(addr + 16 * index + slot, target)
                 except Exception as exc:
@@ -675,7 +716,7 @@ def apply_metadata(bv, meta: GoMetadata, options: ApplyOptions, defs: Optional[C
                     _apply_functions(bv, meta, options, summary, progress, cancelled)
                 _check_cancel(cancelled)
                 if options.data_symbols:
-                    _apply_data_symbols(bv, meta, summary)
+                    _apply_data_symbols(bv, meta, summary, cancelled, progress)
                 _check_cancel(cancelled)
                 if options.define_types and defs is not None:
                     if progress is not None:
@@ -699,14 +740,69 @@ def apply_metadata(bv, meta: GoMetadata, options: ApplyOptions, defs: Optional[C
         else:
             log("warn", "cancelled while applying; the changes made so far are kept (use Undo to revert them)")
         return summary
-    try:
-        bv.store_metadata(METADATA_KEY, metadata_summary(meta))
-    except Exception as exc:
-        log("debug", f"could not store metadata: {exc}")
+    store_summary(bv, metadata_summary(meta))
     updater = getattr(bv, "update_analysis", None)
     if callable(updater) and (summary.functions_created or summary.noreturn):
         updater()
     return summary
+
+
+# --------------------------------------------------------------------------- stored recovery summary
+
+
+def _query(bv, key: str) -> Tuple[bool, object]:
+    """``(found, value)`` of the view metadata ``key`` (a view without metadata support has none)."""
+    try:
+        return True, bv.query_metadata(key)
+    except Exception:  # KeyError when absent; other errors from views or databases that cannot answer
+        return False, None
+
+
+def stored_summary(bv) -> Optional[Dict[str, object]]:
+    """The recovery summary stored in ``bv``, or ``None`` when there is none this release can use.
+
+    The current key is read first, then the keys of earlier releases.  An
+    entry that is not a JSON object is skipped (the next key is tried).  An
+    entry written by a newer release (``format`` above
+    :data:`~.core.report.SUMMARY_FORMAT`, or not an integer) ends the search
+    with ``None``, so its data is never misread; an entry without ``format``
+    predates the field and is used.
+    """
+    for key in (METADATA_KEY,) + LEGACY_METADATA_KEYS:
+        found, value = _query(bv, key)
+        if not found or not isinstance(value, dict):
+            continue
+        layout = value.get("format", 0)
+        if not isinstance(layout, int) or isinstance(layout, bool) or layout > SUMMARY_FORMAT:
+            return None
+        return value
+    return None
+
+
+def was_recovered(bv) -> bool:
+    """True when any release of this plugin stored a recovery summary in ``bv`` (whatever its format)."""
+    return any(_query(bv, key)[0] for key in (METADATA_KEY,) + LEGACY_METADATA_KEYS)
+
+
+def store_summary(bv, summary: Mapping[str, object]) -> bool:
+    """Store ``summary`` under :data:`METADATA_KEY`; then drop the entries of earlier releases' keys.
+
+    The old entries are removed only after the new one is stored, so a
+    failure keeps whatever was there.  Returns whether the summary was stored.
+    """
+    try:
+        bv.store_metadata(METADATA_KEY, dict(summary))
+    except Exception as exc:
+        log("debug", f"could not store metadata: {exc}")
+        return False
+    for key in LEGACY_METADATA_KEYS:
+        if not _query(bv, key)[0]:
+            continue
+        try:
+            bv.remove_metadata(key)
+        except Exception as exc:  # the old entry stays; readers prefer the current key
+            log("debug", f"could not remove the old metadata entry {key!r}: {exc}")
+    return True
 
 
 # --------------------------------------------------------------------------- source line annotations

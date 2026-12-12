@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import bisect
 from dataclasses import dataclass, field
-from typing import Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Callable, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from .errors import ParseError
+from .reader import find_all
 
 __all__ = ["MAX_FIND_HITS", "MemoryImage", "Region"]
 
@@ -180,19 +181,20 @@ class MemoryImage:
         return int(value).to_bytes(self.ptrsize, "big" if self.big_endian else "little")
 
     def find(self, needle: bytes, *, align: int = 1, regions: Optional[Sequence[Region]] = None,
-             max_hits: int = MAX_FIND_HITS) -> Iterator[int]:
-        """Addresses of ``needle`` (aligned to ``align``) in ``regions`` (default: all), in order."""
+             max_hits: int = MAX_FIND_HITS, check: Optional[Callable[[], None]] = None) -> Iterator[int]:
+        """Addresses of ``needle`` (aligned to ``align``) in ``regions`` (default: all), in order.
+
+        Each region is searched in windows (:func:`~.reader.find_all`);
+        ``check`` is called between them and may raise to stop the search.
+        """
         if not needle or align < 1:
             return
         hits = 0
         for region in (self._regions if regions is None else regions):
-            data = region.data
-            pos = data.find(needle)
-            while pos >= 0:
+            for pos in find_all(region.data, needle, check=check):
                 addr = region.start + pos
                 if addr % align == 0:
                     yield addr
                     hits += 1
                     if hits >= max_hits:
                         return
-                pos = data.find(needle, pos + 1)

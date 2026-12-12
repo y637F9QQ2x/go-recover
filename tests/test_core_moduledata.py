@@ -256,3 +256,66 @@ def test_candidates_and_gc_mask_plausibility():
     bad = dict(values, gcdatamask=(77, 0x10))
     worse = moduledata_score(parse_moduledata(moduledata_fixture("go1.10", bad), 0, layout="go1.10"))
     assert worse < moduledata_score(parse_moduledata(blob, 0, layout="go1.10"))
+
+
+def _scan_reference(data, arch, base=0):
+    """``scan_moduledata`` before the windowed unpack (one ``struct.unpack_from`` of every word), to compare."""
+    from go_recover.core.arch import resolve_arch
+    from go_recover.core.moduledata import _LEGACY_LAYOUTS, _MAX_HEADER_GAP, _MODERN_LAYOUTS, MIN_SCORE
+
+    target = resolve_arch(arch)
+    p = target.ptrsize
+    first = (-base) % p
+    count = max(0, (len(data) - first) // p)
+    words = struct.unpack_from(f"{'>' if target.big_endian else '<'}{count}{'Q' if p == 8 else 'I'}", data, first) \
+        if count else ()
+    found = []
+    for i in range(max(0, count - 19)):
+        head = words[i]
+        if not head or head % 4:
+            continue
+        names = ()
+        nxt = words[i + 1]
+        if head < nxt <= head + _MAX_HEADER_GAP and words[i + 2] == words[i + 3] \
+                and words[i + 16] == words[i + 13] and words[i + 17] == words[i + 18] \
+                and nxt <= words[i + 4] <= words[i + 7] <= words[i + 10] <= words[i + 13]:
+            names = _MODERN_LAYOUTS
+        elif nxt == words[i + 2] and words[i + 3] == head + 8 + p and words[i + 4] == words[i + 5]:
+            names = _LEGACY_LAYOUTS
+        best = None
+        for name in names:
+            try:
+                candidate = parse_moduledata(data, first + i * p, arch=target, base=base, layout=name)
+            except ParseError:
+                continue
+            score = moduledata_score(candidate)
+            if score >= MIN_SCORE and (best is None or score > best[0]):
+                best = (score, candidate)
+        if best is not None:
+            found.append(best)
+    found.sort(key=lambda item: (-item[0], item[1].address))
+    return [md for _score, md in found]
+
+
+@pytest.mark.parametrize("window", [1, 2, 3, 5, 7])
+def test_structural_scan_windows_find_what_one_unpack_finds(window):
+    from go_recover.core.moduledata import scan_moduledata
+
+    for layout in ("go1.26", "go1.16", "go1.10"):
+        for ptrsize in (8, 4):
+            blob = moduledata_fixture(layout, _values(layout, ptrsize), ptrsize=ptrsize)
+            arch = Arch("test", ptrsize, False)
+            for shift in range(window + 1):  # the window boundary at every offset of the candidate
+                data = bytes(ptrsize * shift) + blob + bytes(ptrsize * 3) + blob[:ptrsize * 25]
+                expected = _scan_reference(data, arch, 0x4C0000)
+                assert expected  # the fixture is found at all
+                assert scan_moduledata(data, arch, base=0x4C0000, window=window) == expected, (layout, shift)
+
+
+def test_structural_scan_can_be_cancelled_between_windows():
+    from go_recover.core.errors import AnalysisCancelled
+    from go_recover.core.moduledata import scan_moduledata
+
+    with pytest.raises(AnalysisCancelled):
+        scan_moduledata(bytes(8 << 20), "amd64", should_cancel=lambda: True)  # a large zero region
+    assert scan_moduledata(bytes(8 * 1000), "amd64", should_cancel=lambda: True) == []  # one window: no poll

@@ -40,9 +40,9 @@ from .moduledata import (MIN_SCORE, ModuleData, TextMap, moduledata_candidates, 
                          parse_textsectmap, pcln_version_of_layout, scan_moduledata)
 from .pclntab import PclnHeader, PclnTab, PclnVersion, iter_pclntab_candidates, parse_pclntab, \
     parse_pclntab_header
-from .types import (GoItab, GoType, Kind, TypeContext, TypeLayout, collect_types, detect_map_layout,
-                    detect_type_layout, parse_itab, parse_typelinks, pointers_into, sweep_types, valid_descriptor,
-                    walk_itabs, walk_types)
+from .types import (MAX_TYPES, GoItab, GoType, Kind, TypeContext, TypeLayout, collect_types, detect_map_layout,
+                    detect_type_layout, member_budget, parse_itab, parse_typelinks, pointers_into, sweep_types,
+                    valid_descriptor, walk_itabs, walk_types)
 
 __all__ = [
     "PARTS",
@@ -66,6 +66,10 @@ MAX_VERSION_CANDIDATES = 256
 MAX_ITABS = 1 << 20
 MAX_PCLNTAB_CANDIDATES = 16
 MAX_EXTRA_ROOTS = 1 << 20
+#: Warnings one analysis keeps; further ones are only counted (a crafted file can produce one per candidate).
+MAX_WARNINGS = 256
+#: Build info header candidates between two cancellation checks.
+_BUILDINFO_STEP = 1024
 #: Start positions one search for a Go version string covers.  Python's regex engine holds the GIL for a whole
 #: call, and ``GO_VERSION_PATTERN`` (optional ``devel`` prefix) is tried at every position, so a large region is
 #: searched in windows instead of in one call.
@@ -205,7 +209,8 @@ def _runs(image: MemoryImage) -> List[_Run]:
     return [_Run(group) for group in runs]
 
 
-def _hint_runs(image: MemoryImage, hints: Sequence[SectionHint], suffixes: Sequence[str]) -> List[Tuple[int, bytes, int]]:
+def _hint_runs(image: MemoryImage, hints: Sequence[SectionHint],
+               suffixes: Sequence[str]) -> List[Tuple[int, bytes, int]]:
     """``(address, data, offset)`` for every hinted section whose name ends with one of ``suffixes``."""
     found = []
     for hint in hints:
@@ -220,16 +225,39 @@ class _Context:
         self.progress = progress
         self.should_cancel = should_cancel
         self.warnings: List[str] = []
+        self._seen: Set[str] = set()
+        self.suppressed = 0
+        self._run_cache: Optional[Tuple[MemoryImage, List[_Run]]] = None
 
-    def step(self, text: str) -> None:
+    def check(self) -> None:
+        """Raise :class:`AnalysisCancelled` when the caller asked to stop."""
         if self.should_cancel is not None and self.should_cancel():
             raise AnalysisCancelled("analysis cancelled")
+
+    def step(self, text: str) -> None:
+        self.check()
         if self.progress is not None:
             self.progress(text)
 
     def warn(self, text: str) -> None:
-        if text not in self.warnings:
-            self.warnings.append(text)
+        if text in self._seen:
+            return
+        if len(self.warnings) >= MAX_WARNINGS:
+            self.suppressed += 1
+            return
+        self._seen.add(text)
+        self.warnings.append(text)
+
+    def all_warnings(self) -> Tuple[str, ...]:
+        """The kept warnings, plus a line that counts the suppressed ones."""
+        extra = (f"{self.suppressed} more warnings were suppressed",) if self.suppressed else ()
+        return tuple(self.warnings) + extra
+
+    def runs(self, image: MemoryImage) -> List[_Run]:
+        """``_runs(image)``, built once per analysis (joining adjacent regions copies them)."""
+        if self._run_cache is None or self._run_cache[0] is not image:
+            self._run_cache = (image, _runs(image))
+        return self._run_cache[1]
 
 
 # ---------------------------------------------------------------------------- build info
@@ -238,13 +266,17 @@ class _Context:
 def _find_buildinfo(image: MemoryImage, hints: Sequence[SectionHint], ctx: _Context
                     ) -> Tuple[Optional[BuildInfo], Optional[int]]:
     places: List[Tuple[int, bytes, int]] = _hint_runs(image, hints, (".go.buildinfo", "__go_buildinfo"))
-    runs = sorted(_runs(image), key=lambda run: (run.executable, not run.writable, run.start))
+    runs = sorted(ctx.runs(image), key=lambda run: (run.executable, not run.writable, run.start))
     places += [(run.start, run.data, 0) for run in runs]
     seen = set()
+    candidates = 0
     for addr, data, offset in places:
         base = addr - offset
-        pos = find_buildinfo(data, base=base, start=offset)
+        pos = find_buildinfo(data, base=base, start=offset, check=ctx.check)
         while pos is not None:
+            candidates += 1
+            if candidates % _BUILDINFO_STEP == 0:
+                ctx.step("Searching for Go build info")
             if base + pos not in seen:
                 seen.add(base + pos)
                 try:
@@ -255,7 +287,7 @@ def _find_buildinfo(image: MemoryImage, hints: Sequence[SectionHint], ctx: _Cont
                     for text in info.warnings:
                         ctx.warn(text)
                     return info, base + pos
-            pos = find_buildinfo(data, base=base, start=pos + 1)
+            pos = find_buildinfo(data, base=base, start=pos + 1, check=ctx.check)
     return None, None
 
 
@@ -264,13 +296,15 @@ def _data_first(image: MemoryImage) -> List[Region]:
     return sorted(image.regions, key=lambda r: (r.executable, not r.writable, r.start))
 
 
-def _version_matches(data: bytes) -> Iterator["re.Match[bytes]"]:
+def _version_matches(data: bytes, check: Optional[Callable[[], None]] = None) -> Iterator["re.Match[bytes]"]:
     """``GO_VERSION_PATTERN.finditer(data)``, from searches that each cover ``VERSION_SEARCH_WINDOW`` start
     positions and see the longest match past them -- so a match starting in a window is found whole, exactly as
-    one search over the whole buffer finds it."""
+    one search over the whole buffer finds it.  ``check`` is called between windows and may raise to stop."""
     size = len(data)
     position = 0
     while position < size:
+        if position and check is not None:
+            check()
         window = position + VERSION_SEARCH_WINDOW
         if window >= size:
             yield from GO_VERSION_PATTERN.finditer(data, position)
@@ -284,19 +318,21 @@ def _version_matches(data: bytes) -> Iterator["re.Match[bytes]"]:
         position = resume
 
 
-def _find_build_version(image: MemoryImage) -> Optional[Tuple[str, int]]:
+def _find_build_version(image: MemoryImage, ctx: _Context) -> Optional[Tuple[str, int]]:
     """``runtime.buildVersion``: a ``go1.x`` string referenced by a Go string header in data."""
+    ctx.step("Searching for the Go version string")
     candidates = 0
     regions = _data_first(image)
     headers = [r for r in regions if r.writable] or regions
     for region in regions:
-        for match in _version_matches(region.data):
+        for match in _version_matches(region.data, ctx.check):
             candidates += 1
             if candidates > MAX_VERSION_CANDIDATES:
                 return None
+            ctx.step("Searching for the Go version string")
             addr = region.start + match.start()
             needle = image.pack_ptr(addr)
-            for hit in image.find(needle, align=image.ptrsize, regions=headers, max_hits=64):
+            for hit in image.find(needle, align=image.ptrsize, regions=headers, max_hits=64, check=ctx.check):
                 try:
                     length = image.ptr(hit + image.ptrsize)
                 except ParseError:
@@ -308,9 +344,10 @@ def _find_build_version(image: MemoryImage) -> Optional[Tuple[str, int]]:
     return None
 
 
-def _modinfo_without_header(image: MemoryImage, go_version: Optional[str]) -> Optional[BuildInfo]:
+def _modinfo_without_header(image: MemoryImage, go_version: Optional[str], ctx: _Context) -> Optional[BuildInfo]:
     for region in _data_first(image):
-        found = find_modinfo(region.data)
+        ctx.check()
+        found = find_modinfo(region.data, check=ctx.check)
         if found is not None:
             offset, text = found
             return buildinfo_from_strings(go_version or "", text, ptrsize=image.ptrsize,
@@ -333,11 +370,11 @@ class _Choice:
     md_known: bool = False
 
 
-def _magic_candidates(image: MemoryImage) -> List[_Choice]:
+def _magic_candidates(image: MemoryImage, ctx: _Context) -> List[_Choice]:
     found: List[_Choice] = []
-    runs = sorted(_runs(image), key=lambda run: (run.writable, run.executable, run.start))
+    runs = sorted(ctx.runs(image), key=lambda run: (run.writable, run.executable, run.start))
     for run in runs:
-        for header in iter_pclntab_candidates(run.data, base=run.start):
+        for header in iter_pclntab_candidates(run.data, base=run.start, check=ctx.check):
             found.append(_Choice(header, run.data, header.offset, run.start + header.offset))
             if len(found) >= MAX_PCLNTAB_CANDIDATES:
                 return found
@@ -380,14 +417,14 @@ def _select_pclntab(image: MemoryImage, hints: Sequence[SectionHint], go_version
             return _Choice(parse_pclntab_header(data, offset), data, offset, addr), ()
         except ParseError as exc:
             ctx.warn(f"section at {addr:#x} named like a pclntab is not one: {exc}")
-    candidates = _magic_candidates(image)
+    candidates = _magic_candidates(image, ctx)
     if not candidates:
         return None, ()
     if len(candidates) == 1:
         return candidates[0], ()
     ranked = []
     for choice in candidates:
-        choice.md = _find_moduledata(image, choice.addr, choice.header, go_version)
+        choice.md = _find_moduledata(image, choice.addr, choice.header, go_version, ctx)
         choice.md_known = True
         coverage = _exec_coverage(image, choice)
         ranked.append(((choice.md is not None, coverage >= 0.9, coverage, choice.header.nfunc), choice))
@@ -404,9 +441,9 @@ def _select_pclntab(image: MemoryImage, hints: Sequence[SectionHint], go_version
 def _structural_pclntab(image: MemoryImage, ctx: _Context) -> Optional[_Choice]:
     """Find the moduledata by its shape and take the pclntab layout from it (pclntab magic unknown)."""
     arch = Arch("", image.ptrsize, image.big_endian)
-    runs = sorted((r for r in _runs(image) if not r.executable), key=lambda run: (not run.writable, run.start))
+    runs = sorted((r for r in ctx.runs(image) if not r.executable), key=lambda run: (not run.writable, run.start))
     for run in runs:
-        for md in scan_moduledata(run.data, arch, base=run.start):
+        for md in scan_moduledata(run.data, arch, base=run.start, should_cancel=ctx.should_cancel):
             pcl = md.pclntab
             if not image.contains(pcl, 8):
                 continue
@@ -473,13 +510,13 @@ def _semantic_score(image: MemoryImage, md: ModuleData) -> int:
 
 
 def _find_moduledata(image: MemoryImage, pcl_addr: int, header: PclnHeader,
-                     go_version: Optional[Tuple[int, int, int]]) -> Optional[ModuleData]:
+                     go_version: Optional[Tuple[int, int, int]], ctx: _Context) -> Optional[ModuleData]:
     arch = Arch("", header.ptrsize, header.big_endian)
     best: Optional[Tuple[int, ModuleData]] = None
-    runs = sorted(_runs(image), key=lambda run: (run.executable, not run.writable, run.start))
+    runs = sorted(ctx.runs(image), key=lambda run: (run.executable, not run.writable, run.start))
     for run in runs:
         for score, found in moduledata_candidates(run.data, pcl_addr, arch, base=run.start, version=header.version,
-                                                  go_version=go_version, header=header):
+                                                  go_version=go_version, header=header, check=ctx.check):
             total = score + _semantic_score(image, found)
             if best is None or total > best[0]:
                 best = (total, found)
@@ -653,11 +690,13 @@ def _extra_candidates(image: MemoryImage, tctx: TypeContext, md: ModuleData, opt
             continue
         # the type region's own pointers are followed as references; scan only the data around it
         pieces = [(region.start, min(region.end, lo)), (max(region.start, hi), region.end)]
+        view = memoryview(region.data)
         for start, end in pieces:
             if end - start < md.ptrsize:
                 continue
-            chunk = region.data[start - region.start:end - region.start]
-            for addr in pointers_into(chunk, start, lo, hi, ptrsize=md.ptrsize, big_endian=md.big_endian):
+            chunk = view[start - region.start:end - region.start]  # a view, not a copy of the region
+            for addr in pointers_into(chunk, start, lo, hi, ptrsize=md.ptrsize, big_endian=md.big_endian,
+                                      should_cancel=ctx.should_cancel):
                 if addr not in found and valid_descriptor(tctx, addr) is not None:
                     found.add(addr)
     if type_roots is not None:
@@ -700,11 +739,14 @@ def _recover_types(image: MemoryImage, md: ModuleData, version: PclnVersion,
     roots: List[int] = []
     links = md.typelinks
     if links is not None and links.len:
-        raw = image.try_read(links.ptr, 4 * links.len)
+        count = min(links.len, MAX_TYPES)
+        if links.len > count:
+            ctx.warn(f"moduledata.typelinks claims {links.len} entries; only the first {count} are used")
+        raw = image.try_read(links.ptr, 4 * count)
         if raw is None:
             ctx.warn("typelinks are not mapped")
         else:
-            roots += [md.types + off for off in parse_typelinks(raw, 0, links.len, big_endian=md.big_endian)]
+            roots += [md.types + off for off in parse_typelinks(raw, 0, count, big_endian=md.big_endian)]
     itab_addrs: List[int] = []
     if md.typedesclen is not None:
         walked, problem = walk_types(tctx, md.types + md.ptrsize, md.types + md.typedesclen,
@@ -714,7 +756,7 @@ def _recover_types(image: MemoryImage, md: ModuleData, version: PclnVersion,
             ctx.warn(f"the type descriptor walk {problem}")
         if options.itabs and md.itabsize:
             itab_addrs, problem = walk_itabs(image, tctx, md.types + (md.itaboffset or 0), md.itabsize,
-                                             max_itabs=MAX_ITABS)
+                                             max_itabs=MAX_ITABS, should_cancel=ctx.should_cancel)
             if problem:
                 ctx.warn(f"the itab walk {problem}")
             for addr in itab_addrs:
@@ -746,25 +788,34 @@ def _recover_types(image: MemoryImage, md: ModuleData, version: PclnVersion,
     if len(layout.map_layouts()) > 1:
         layout = detect_map_layout(tctx, roots + extra)
         tctx = tctx.with_layout(layout)
-    collection = collect_types(tctx, roots, max_types=options.max_types, should_cancel=ctx.should_cancel)
+    # one budget for the fields, methods and parameters both collections decode (shared member arrays would
+    # otherwise be decoded again for every descriptor that points at them)
+    budget = member_budget(options.max_types)
+    collection = collect_types(tctx, roots, max_types=options.max_types, should_cancel=ctx.should_cancel,
+                               max_members=budget)
     types = dict(collection.types)
     errors = dict(collection.errors)
     truncated = collection.truncated
+    capped = collection.members_capped
     from_scan = 0
     remaining = [addr for addr in extra if addr not in types]
-    if remaining and not truncated:
+    if remaining and not truncated and not capped:
         ctx.step("Decoding type descriptors found outside typelinks")
         more = collect_types(tctx, remaining, max_types=max(0, options.max_types - len(types)),
-                             should_cancel=ctx.should_cancel, skip=set(types))
+                             should_cancel=ctx.should_cancel, skip=set(types),
+                             max_members=max(0, budget - collection.members))
         from_scan = len(more.types)
         types.update(more.types)
         for addr, text in more.errors.items():
             errors.setdefault(addr, text)
         truncated = more.truncated
+        capped = more.members_capped
     if errors:
         ctx.warn(f"{len(errors)} type descriptors could not be decoded")
     if truncated:
         ctx.warn(f"type recovery stopped at {options.max_types} types (setting go_recover.maxTypes)")
+    if capped:
+        ctx.warn(f"type recovery stopped after decoding {budget} fields, methods and parameters")
     layout = _itab_hash_layout(image, layout, itab_addrs, types)
     itabs: List[GoItab] = []
     for addr in itab_addrs:
@@ -795,7 +846,7 @@ def _locate(image: MemoryImage, hints: Sequence[SectionHint], go_version: Option
         ctx.step("Searching for runtime.firstmoduledata by its shape")
         choice = _structural_pclntab(image, ctx)
     if choice is not None and not choice.md_known:
-        choice.md = _find_moduledata(image, choice.addr, choice.header, go_version)
+        choice.md = _find_moduledata(image, choice.addr, choice.header, go_version, ctx)
         choice.md_known = True
     return choice, others
 
@@ -806,14 +857,14 @@ def load_pclntab(image: MemoryImage, sections: Sequence[SectionHint] = (), *, sy
     ctx = _Context(None, None)
     choice, _others = _locate(image, sections, None, ctx)
     if choice is None:
-        return None, None, ["no pclntab found"] + ctx.warnings
+        return None, None, ["no pclntab found"] + list(ctx.all_warnings())
     md = choice.md
     text_map = _text_map(image, md, ctx)
     text, _source = _text_base(choice, md, sections, ctx, image, symbols, entry_point)
     try:
-        return _parse_table(choice, text, text_map, md, image, None), md, ctx.warnings
+        return _parse_table(choice, text, text_map, md, image, None), md, list(ctx.all_warnings())
     except ParseError as exc:
-        return None, md, ctx.warnings + [f"pclntab at {choice.addr:#x} is unreadable: {exc}"]
+        return None, md, list(ctx.all_warnings()) + [f"pclntab at {choice.addr:#x} is unreadable: {exc}"]
 
 
 def analyze_image(image: MemoryImage, *, sections: Sequence[SectionHint] = (),
@@ -879,12 +930,12 @@ def analyze_image(image: MemoryImage, *, sections: Sequence[SectionHint] = (),
     # searches for runtime.buildVersion and the framed module info would find nothing that matters.
     fallback = choice is not None or not options.pclntab
     if go_version is None and fallback:
-        found = _find_build_version(image)
+        found = _find_build_version(image, ctx)
         if found is not None:
             go_version, version_source = found[0], "runtime.buildVersion"
             vt = parse_go_version(go_version)
     if info is None and options.buildinfo and fallback:
-        info = _modinfo_without_header(image, go_version)
+        info = _modinfo_without_header(image, go_version, ctx)
         if info is not None:
             ctx.warn("no build info header; module info recovered from its framing")
 
@@ -894,8 +945,11 @@ def analyze_image(image: MemoryImage, *, sections: Sequence[SectionHint] = (),
     from_scan = 0
     if md is not None and header is not None and options.types:
         ctx.step("Decoding type descriptors")
-        types, itabs, layout, from_scan = _recover_types(image, md, header.version, vt, options, ctx, info,
-                                                         text_map, type_roots)
+        try:
+            types, itabs, layout, from_scan = _recover_types(image, md, header.version, vt, options, ctx, info,
+                                                             text_map, type_roots)
+        except ParseError as exc:  # keep the functions: this function raises only AnalysisCancelled
+            ctx.warn(f"type recovery failed: {exc}")
 
     decoded = {"buildinfo"} if options.buildinfo else set()
     if options.pclntab:
@@ -914,7 +968,7 @@ def analyze_image(image: MemoryImage, *, sections: Sequence[SectionHint] = (),
         ptrsize=ptrsize if header is not None else None, big_endian=big_endian if header is not None else None,
         quantum=header.quantum if header is not None else None, text_start=text_start,
         text_start_source=text_source, functions=functions, moduledata=md, buildinfo=info,
-        buildinfo_address=info_addr, types=types, itabs=itabs, type_layout=layout, warnings=tuple(ctx.warnings),
+        buildinfo_address=info_addr, types=types, itabs=itabs, type_layout=layout, warnings=ctx.all_warnings(),
         pclntab=tab, decoded=frozenset(decoded), skip_reasons=tuple(options.skip_reasons),
         pclntab_nfunc=header.nfunc if header is not None else None, types_from_scan=from_scan,
         embedded_pclntabs=others, text_map=text_map, pclntab_magic_ok=header.magic_ok if header is not None else True,
@@ -924,6 +978,8 @@ def analyze_image(image: MemoryImage, *, sections: Sequence[SectionHint] = (),
 def _functions(tab: PclnTab, options: RecoverOptions, ctx: _Context) -> Tuple[GoFunction, ...]:
     out: List[GoFunction] = []
     for index, entry in enumerate(tab.func_entries):
+        # a shared hostile pc-value table can make one entry expensive: poll for every function
+        ctx.check()
         if index % 8192 == 0 and index:
             ctx.step(f"Decoding function names ({index}/{len(tab)})")
         file_name: Optional[str] = None

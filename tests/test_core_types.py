@@ -1,13 +1,15 @@
 """Type descriptors: abi.Type layouts of every kind, names, uncommon methods, itabs and layout detection."""
 
 import struct
+import time
+from collections import deque
 
 import pytest
 
 from go_recover.core.errors import AnalysisCancelled, LimitError, ParseError
 from go_recover.core.image import MemoryImage, Region
-from go_recover.core.types import (GoField, GoIMethod, GoMethod, Kind, TypeContext, TypeLayout, collect_types,
-                                   detect_type_layout, header_size, parse_itab, parse_name, parse_type,
+from go_recover.core.types import (MAX_TYPES, GoField, GoIMethod, GoMethod, Kind, TypeContext, TypeLayout,
+                                   collect_types, detect_type_layout, header_size, parse_itab, parse_name, parse_type,
                                    parse_typelinks, uncommon_offset)
 from gofixtures import TypeBlob, sample_types
 
@@ -528,3 +530,209 @@ def test_walk_itabs(ptrsize):
     wrong = MemoryImage([Region(BASE, blob.bytes()), Region(at, itab(t["int"], t["int"], [1]))], ptrsize=ptrsize)
     found, problem = walk_itabs(wrong, ctx, at, one)
     assert found == [] and "not an interface" in problem
+
+
+# --------------------------------------------------------------------------- shared member arrays (work budgets)
+
+
+def _shared_fields_blob(structs, fields):
+    """``structs`` struct descriptors that all point at one array of ``fields`` int fields (a crafted binary)."""
+    blob = TypeBlob(BASE)
+    int_t = blob.basic("Int", 8, "int")
+    field_name = blob.name("F")
+    pkg = blob.name("main", exported=False)
+    blob.buf += bytes(-len(blob.buf) % 8)
+    fields_at = blob.end
+    blob.buf += struct.pack("<QQQ", BASE + field_name, int_t, 0) * fields
+    addrs = []
+    for i in range(structs):
+        data = blob._common("Struct", 8, "main.S", tflag=4)  # named, no uncommon data
+        data += blob._word(BASE + pkg) + blob._word(fields_at) + blob._word(fields) + blob._word(fields)
+        addrs.append(blob._place(data, f"main.S{i}"))
+    return blob, addrs, int_t
+
+
+def _reference_collect(ctx, roots, max_types):
+    """The collection before the work budget: dedupe at pop time (kept to check the results did not change)."""
+    from go_recover.core.types import parse_type_at
+
+    queue = deque(roots)
+    seen, types, errors, truncated = set(), {}, {}, False
+    while queue:
+        addr = queue.popleft()
+        if not addr or addr in seen:
+            continue
+        seen.add(addr)
+        if len(types) >= max_types:
+            truncated = True
+            break
+        try:
+            parsed = parse_type_at(ctx, addr)
+        except ParseError as exc:
+            errors[addr] = str(exc)
+            continue
+        types[addr] = parsed
+        queue.extend(ref for ref in parsed.references if ref not in seen)
+    return types, errors, truncated
+
+
+@pytest.mark.parametrize("ptrsize, big, minor", [(8, False, 26), (4, True, 16), (8, False, 18), (4, False, 7)])
+def test_collect_types_results_are_unchanged_by_the_budget(ptrsize, big, minor):
+    blob, t = _blob(ptrsize, big, minor)
+    ctx = _ctx(blob, TypeLayout.for_go_version((1, minor)))
+    root_sets = [list(t.values()), [t["*main.Node"], t["*main.Node"], 0], [BASE + 1, BASE - 0x100, t["int"]],
+                 list(reversed(list(t.values())))]
+    for roots in root_sets:
+        for max_types in (1, 3, 7, MAX_TYPES):
+            found = collect_types(ctx, roots, max_types=max_types)
+            assert (found.types, found.errors, found.truncated) == _reference_collect(ctx, roots, max_types)
+            assert not found.members_capped and found.members >= len(found.types)
+
+
+def test_member_budget_defaults():
+    from go_recover.core.types import member_budget
+
+    assert member_budget(1024) == 1 << 20 and member_budget(200_000) == 3_200_000
+    assert member_budget(MAX_TYPES) == 16 * MAX_TYPES
+
+
+def test_shared_member_arrays_stop_at_the_member_budget():
+    """1024 descriptors share one 65536-field array: each would decode it again without a total budget."""
+    blob, addrs, int_t = _shared_fields_blob(1024, 1 << 16)
+    ctx = TypeContext(blob.bytes(), BASE, 0, 8, False, TypeLayout(), TEXT)
+    started = time.monotonic()
+    found = collect_types(ctx, addrs, max_types=1024, max_members=1 << 18)
+    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    assert found.members_capped and not found.truncated and found.members > 1 << 18
+    assert len(found.types) == 4 and all(len(found.types[a].fields) == 1 << 16 for a in addrs[:4])
+    small = collect_types(ctx, [int_t])  # a well-formed collection is not affected
+    assert set(small.types) == {int_t} and not small.members_capped
+
+
+def test_collect_types_polls_cancellation_by_decoded_members():
+    blob, addrs, _int_t = _shared_fields_blob(1024, 1 << 16)
+    ctx = TypeContext(blob.bytes(), BASE, 0, 8, False, TypeLayout(), TEXT)
+    polls = []
+
+    def cancel_on_second_poll():
+        polls.append(1)
+        return len(polls) > 1
+
+    with pytest.raises(AnalysisCancelled):
+        collect_types(ctx, addrs, should_cancel=cancel_on_second_poll)
+    # each descriptor decodes 65537 members: the second one crosses the second poll boundary, long before the
+    # every-1024-descriptors poll would have run
+    assert len(polls) == 2
+
+
+def _big_interface_blob(methods):
+    """An unnamed interface with ``methods`` methods whose names all share one name record."""
+    blob = TypeBlob(BASE)
+    int_t = blob.basic("Int", 8, "int")
+    method_name = blob.name("M")
+    pkg = blob.name("main", exported=False)
+    blob.buf += bytes(-len(blob.buf) % 8)
+    methods_at = blob.end
+    blob.buf += struct.pack("<ii", method_name, int_t - BASE) * methods
+    data = blob._common("Interface", 16, "interface { M() }", ptrdata=16)
+    data += blob._word(BASE + pkg) + blob._word(methods_at) + blob._word(methods) + blob._word(methods)
+    return blob, blob._place(data, "big"), int_t
+
+
+def test_walk_itabs_does_not_decode_a_shared_interface_again():
+    from go_recover.core.types import walk_itabs
+
+    blob, iface, int_t = _big_interface_blob(1 << 16)
+    ctx = TypeContext(blob.bytes(), BASE, 0, 8, False, TypeLayout.for_go_version((1, 27)), TEXT)
+    at = 0x900000
+    itab = iface.to_bytes(8, "little") + int_t.to_bytes(8, "little") + (0x1234).to_bytes(4, "little") + bytes(4)
+    itab += bytes(8)  # fun[0] == 0: the type does not implement the interface, so the itab has one slot
+    image = MemoryImage([Region(BASE, blob.bytes()), Region(at, itab * 200)])
+    started = time.monotonic()
+    found, problem = walk_itabs(image, ctx, at, 32 * 200)
+    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    assert problem is None and found == [at + 32 * i for i in range(200)]
+    many = MemoryImage([Region(BASE, blob.bytes()), Region(at, itab * 2048)])
+    with pytest.raises(AnalysisCancelled):
+        walk_itabs(many, ctx, at, 32 * 2048, should_cancel=lambda: True)
+
+
+def test_walk_itabs_counts_without_decoding_names_but_with_the_same_checks():
+    from go_recover.core.types import _interface_method_count, parse_type_at
+
+    blob, t = _blob()
+    ctx = _ctx(blob)
+    for name in ("main.Stringer", "interface {}"):
+        assert _interface_method_count(ctx, t[name]) == len(parse_type_at(ctx, t[name]).imethods)
+    with pytest.raises(ParseError, match="not an interface"):
+        _interface_method_count(ctx, t["int"])
+    iface = t["main.Stringer"]
+    for rel, fmt, value, message in ((21, "<B", 3, "alignment"), (8, "<Q", 1 << 40, "ptrdata"),
+                                     (48 + 16, "<Q", 7, "method slice"), (48 + 8, "<Q", 0x10, "outside")):
+        broken = TypeContext(_corrupt(blob, iface, rel, fmt, value), BASE, 0, 8, False, TypeLayout(), TEXT)
+        with pytest.raises(ParseError, match=message):
+            _interface_method_count(broken, iface)
+
+
+def test_layout_detection_does_not_decode_field_types_in_full():
+    """A sample struct whose fields point at a 65536-field struct: only the field types' sizes are read."""
+    blob, (huge,), _int_t = _shared_fields_blob(1, 1 << 16)  # an 8-byte struct with 65536 fields
+    sample = blob.struct("main.S", 64 * 8, [(f"F{i}", huge, 8 * i) for i in range(64)])
+    start = TypeContext(blob.bytes(), BASE, 0, 8, False, TypeLayout(True, True, True), TEXT)
+    started = time.monotonic()
+    layout = detect_type_layout(start, [sample], name_encoding_known=True)
+    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    assert layout.shifted_field_offsets is False  # the plain offsets fit, the halved ones overlap
+
+
+def test_field_votes_stop_after_the_field_budget():
+    from go_recover.core.types import _field_votes
+
+    blob, t = _blob(8, False, 26)
+    ctx = _ctx(blob, TypeLayout())
+    structs = [t["main.Point"], t["main.Node"]]
+    assert _field_votes(ctx, structs) == (2, 0)
+    assert _field_votes(ctx, structs, max_fields=5) == (1, 0)  # main.Point's fields spend the budget
+
+
+def test_sweep_polls_before_every_full_validation_and_has_a_member_budget():
+    from go_recover.core.types import sweep_types
+
+    blob, _t = _blob()
+    ctx = _ctx(blob)
+    polls = []
+    with pytest.raises(AnalysisCancelled):
+        sweep_types(ctx, should_cancel=lambda: polls.append(1) or True)
+    assert len(polls) == 1  # the first plausible header, not only every 65536 positions
+    everything = sweep_types(ctx)
+    few = sweep_types(ctx, max_members=1)
+    assert few == everything[:len(few)] and len(few) < len(everything)
+
+
+@pytest.mark.parametrize("window", [1, 2, 3, 5, 8])
+def test_pointers_into_windows_find_what_one_unpack_finds(window):
+    import random
+
+    from go_recover.core.types import pointers_into
+
+    rng = random.Random(window)
+    for _ in range(200):
+        ptrsize = rng.choice((4, 8))
+        lo, hi = 0x460000, 0x460000 + 0x40
+        words = [rng.choice((rng.randrange(lo - 8, hi + 8), rng.getrandbits(8 * ptrsize)))
+                 for _ in range(rng.randrange(0, 24))]
+        data = rng.randbytes(rng.randrange(0, 4)) + b"".join(w.to_bytes(ptrsize, "little") for w in words)
+        base = rng.randrange(0, 16)
+        first = (-base) % ptrsize
+        count = max(0, (len(data) - first) // ptrsize)
+        everything = struct.unpack_from(f"<{count}{'Q' if ptrsize == 8 else 'I'}", data, first) if count else ()
+        expected = sorted({w for w in everything if lo <= w < hi and not w % ptrsize})
+        assert pointers_into(data, base, lo, hi, ptrsize=ptrsize, window=window) == expected
+
+
+def test_pointers_into_can_be_cancelled_between_windows():
+    from go_recover.core.types import pointers_into
+
+    with pytest.raises(AnalysisCancelled):
+        pointers_into(bytes(8 * 64), 0, 1, 2, window=8, should_cancel=lambda: True)
+    assert pointers_into(bytes(8 * 8), 0, 1, 2, window=8, should_cancel=lambda: True) == []  # one window only

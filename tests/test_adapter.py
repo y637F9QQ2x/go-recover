@@ -8,8 +8,9 @@ import binaryninja as bn
 from bnviews import view_from_synthetic
 from go_recover import bn_adapter as adapter
 from go_recover.core.cgen import build_c_definitions
-from go_recover.core.recover import GoFunction, analyze_image
-from go_recover.core.types import GoField, GoType, Kind
+from go_recover.core.errors import AnalysisCancelled
+from go_recover.core.recover import GoFunction, GoMetadata, analyze_image
+from go_recover.core.types import GoField, GoMethod, GoType, Kind
 from gofixtures import synthetic_go
 
 
@@ -35,6 +36,20 @@ def test_image_and_hints_from_view():
     assert [(r.start, r.data) for r in adapter.image_from_view(flat).regions] == [(0x10, b"abcd")]
     capped = adapter.image_from_view(bv, max_bytes=0x600)
     assert len(capped.regions) < len(go.sections) and any("not analyzed" in e[1] for e in bn.LOG)
+
+
+def test_only_the_file_backed_part_of_a_segment_is_read():
+    """A tiny file can declare a huge zero-filled segment tail (ELF p_memsz, PE VirtualSize): it is not read."""
+    flags = bn.SegmentFlag.SegmentReadable | bn.SegmentFlag.SegmentWritable
+    bv = bn.BinaryView(b"\xaa" * 0x1000, start=0x1000,
+                       segments=[bn.Segment(0x1000, 0x7000_0000, flags, data_length=0x1000)])
+    image = adapter.image_from_view(bv)
+    assert [(r.start, len(r.data)) for r in image.regions] == [(0x1000, 0x1000)]
+    assert bv.reads == [(0x1000, 0x1000)]
+    zero_filled = bn.BinaryView(b"\xaa" * 0x10, start=0x1000, segments=[bn.Segment(0x1000, 0x10, flags, data_length=0)])
+    assert adapter.image_from_view(zero_filled).regions == () and zero_filled.reads == []
+    with pytest.raises(AnalysisCancelled):
+        adapter.image_from_view(bv, cancelled=lambda: True)
 
 
 def test_view_arch():
@@ -137,6 +152,46 @@ def test_cancellation_stops_applying():
     go, bv, meta = _analyzed()
     summary = adapter.apply_metadata(bv, meta, adapter.ApplyOptions(), None, cancelled=lambda: True)
     assert summary.functions_renamed == 0 and any("cancelled" in t for _l, t, _g in bn.LOG)
+
+
+def _cancel_after(calls):
+    seen = []
+
+    def cancelled():
+        seen.append(1)
+        return len(seen) > calls
+    return cancelled
+
+
+def test_naming_many_type_descriptors_checks_for_cancellation():
+    types = tuple(GoType(0x1000000 + 0x40 * i, Kind.Int, f"main.T{i}", 8, tflag=4, align=8, field_align=8)
+                  for i in range(10_000))
+    meta = GoMetadata(types=types)
+    bv = bn.BinaryView(b"\x00" * 0x10, start=0x1000)
+    options = adapter.ApplyOptions(create_functions=False, rename_functions=False, entry_comments=False,
+                                   define_types=False, data_symbols=True, data_types=False, mark_noreturn=False)
+    # the first check runs before the data symbols, the second one after 4096 of them
+    summary = adapter.apply_metadata(bv, meta, options, cancelled=_cancel_after(1))
+    assert summary.cancelled and summary.data_symbols == 4096
+    done = adapter.apply_metadata(bn.BinaryView(b"\x00" * 0x10, start=0x1000), meta, options)
+    assert not done.cancelled and done.data_symbols == 10_000
+
+
+def test_shared_method_arrays_check_for_cancellation():
+    methods = tuple(GoMethod(f"M{i}", None, 0x401000 + i, 0x402000 + i) for i in range(1000))
+    types = tuple(GoType(0x1000000 + 0x40 * i, Kind.Struct, f"main.T{i}", 8, tflag=5, align=8, field_align=8,
+                         methods=methods, parts=(("methods", 0x2000000, len(methods)),)) for i in range(10))
+    meta = GoMetadata(types=types, ptrsize=8)
+    bv = bn.BinaryView(b"\x00" * 0x10, start=0x1000)
+    options = adapter.ApplyOptions(create_functions=False, rename_functions=False, entry_comments=False,
+                                   define_types=False, data_symbols=False, data_types=True, mark_noreturn=False)
+    # four checks pass (around the steps and before the runtime type declarations); the fifth one, after 4096
+    # calls into the view, stops it: 10 types share one 1000-method array, 20000 references in all
+    summary = adapter.apply_metadata(bv, meta, options, cancelled=_cancel_after(4))
+    added = sum(1 for kind, _addr in bv.mutations if kind == "data_ref")  # the undo step removed them again
+    assert summary.cancelled and 0 < added < 4096 and bv.data_refs == []
+    done = adapter.apply_metadata(bn.BinaryView(b"\x00" * 0x10, start=0x1000), meta, options)
+    assert not done.cancelled
 
 
 def test_type_definition_falls_back_to_smaller_groups():

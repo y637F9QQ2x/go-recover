@@ -1,4 +1,4 @@
-"""Varints: known answers from Go's encoding/binary (varint_test.go) and LEB128 references."""
+"""Varints: hand-computed base-128 (LEB128) known answers, boundary values and round trips."""
 
 import random
 
@@ -8,9 +8,9 @@ from go_recover.core.errors import ParseError
 from go_recover.core.varint import (encode_uvarint, encode_varint, read_uvarint, read_uvarint32, read_varint,
                                     zigzag_decode, zigzag_encode)
 
-# The int64 values of encoding/binary's varint_test.go.
-GO_TEST_VALUES = [-1 << 63, (-1 << 63) + 1, -1, 0, 1, 2, 10, 20, 63, 64, 65, 127, 128, 129, 255, 256, 257,
-                  (1 << 63) - 1]
+# Every power of two and its neighbours: each length of the 7-bit groups and both ends of the int64 range.
+BOUNDARY_VALUES = sorted({v for k in range(64) for v in ((1 << k) - 1, 1 << k, (1 << k) + 1, -(1 << k),
+                                                           -(1 << k) - 1) if -(1 << 63) <= v < (1 << 63)})
 
 
 @pytest.mark.parametrize("value, encoded", [
@@ -31,8 +31,8 @@ def test_varint_known_answers(value, encoded):
     assert read_varint(bytes.fromhex(encoded)) == (value, len(encoded) // 2)
 
 
-@pytest.mark.parametrize("value", GO_TEST_VALUES)
-def test_go_varint_round_trip(value):
+@pytest.mark.parametrize("value", BOUNDARY_VALUES)
+def test_boundary_round_trip(value):
     encoded = encode_varint(value)
     assert read_varint(encoded) == (value, len(encoded))
     if value >= 0:
@@ -40,14 +40,14 @@ def test_go_varint_round_trip(value):
 
 
 def test_buffer_too_small_is_truncation():
-    # TestBufferTooSmall: 0x80 continuation bytes without an end
+    # continuation bytes (0x80) with no final byte
     for count in range(0, 5):
         with pytest.raises(ParseError):
             read_uvarint(b"\x80" * count)
 
 
 @pytest.mark.parametrize("data", [
-    bytes([0x80] * 9 + [0x02]),  # TestOverflow: 10th byte > 1
+    bytes([0x80] * 9 + [0x02]),  # the 10th byte may only carry bit 63
     bytes([0x80] * 12 + [0x01, 0, 0]),  # more than 10 bytes
     bytes([0xFF] * 11),
 ])
@@ -56,8 +56,8 @@ def test_overflow_vectors(data):
         read_uvarint(data)
 
 
-def test_non_canonical_zero():
-    # TestNonCanonicalZero
+def test_non_minimal_zero_is_accepted():
+    # zero padded with continuation bytes still decodes (the length is what the bytes say)
     assert read_uvarint(bytes([0x80, 0x80, 0x80, 0])) == (0, 4)
 
 

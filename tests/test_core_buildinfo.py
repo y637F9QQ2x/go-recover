@@ -1,6 +1,7 @@
-"""Build info: debug/buildinfo blob formats and runtime/debug.ParseBuildInfo semantics."""
+"""Build info: the go:buildinfo blob formats and the module info text (vectors written for this project)."""
 
 import random
+import time
 
 import pytest
 
@@ -106,38 +107,55 @@ def test_unframed_or_malformed_module_info_degrades():
 # --------------------------------------------------------------------------- module info text
 
 
-def test_go_fuzz_seed_cases():
-    """The seeds of runtime/debug.FuzzParseBuildInfoRoundTrip."""
-    info = parse_modinfo("path\trsc.io/fortune\nmod\trsc.io/fortune\tv1.0.0\n")
-    assert info.path == "rsc.io/fortune" and info.main == Module("rsc.io/fortune", "v1.0.0", "")
-    # an unterminated last line is ignored, as by ParseBuildInfo
-    assert parse_modinfo("path\tcmd/test2json") == ModInfo()
-    info = parse_modinfo("go\t1.18\npath\texample.com/m\nmod\texample.com/m\t(devel)\t\nbuild\t-compiler=gc\n")
-    assert info.main == Module("example.com/m", "(devel)", "") and info.settings == (("-compiler", "gc"),)
-    info = parse_modinfo('go 1.18\npath example.com/m\nbuild CRAZY_ENV="requires\\nescaping"\n')
-    assert info == ModInfo()  # space-separated lines are not Go's format
-    info = parse_modinfo('build\tCRAZY_ENV="requires\\nescaping"\n')
-    assert info.settings == (("CRAZY_ENV", "requires\nescaping"),)
+def test_module_info_records():
+    info = parse_modinfo("path\texample.org/tool\nmod\texample.org/tool\tv2.3.4\n")
+    assert info.path == "example.org/tool" and info.main == Module("example.org/tool", "v2.3.4", "")
+    # an unterminated last line is ignored
+    assert parse_modinfo("path\texample.org/cmd/x") == ModInfo()
+    info = parse_modinfo("go\tgo1.24.2\npath\texample.org/app\nmod\texample.org/app\t(devel)\t\n"
+                         "build\t-trimpath=true\n")
+    assert info.main == Module("example.org/app", "(devel)", "") and info.settings == (("-trimpath", "true"),)
+    info = parse_modinfo('path example.org/app\nbuild MY_FLAGS="two\\nlines"\n')
+    assert info == ModInfo()  # records are tab-separated; spaces do not separate fields
+    info = parse_modinfo('build\tMY_FLAGS="two\\nlines"\n')
+    assert info.settings == (("MY_FLAGS", "two\nlines"),)
+    # a blank or unknown line between a dependency and its replacement does not detach the replacement
+    info = parse_modinfo("dep\ta\tv1\th1:a\n\nnote\tx\n=>\tb\tv2\th1:b\n")
+    assert info.deps == (Module("a", "v1", "h1:a", Module("b", "v2", "h1:b")),)
 
 
 @pytest.mark.parametrize("text, message", [
-    ("mod\tonly\n", "2 or 3 columns"),
-    ("dep\ta\tb\tc\td\n", "2 or 3 columns"),
-    ("=>\ta\tb\tc\n", "no module on previous line"),
-    ("dep\ta\tv1\n=>\ta\tb\n", "3 columns for replacement"),
-    ("build\t\n", "missing '='"),
-    ("build\t=x\n", "missing key"),
-    ("build\tkey\n", "missing '=' after key"),
-    ("build\tk y=v\n", "must be quoted"),
-    ("build\tk=v w\n", "must be quoted"),
-    ('build\t"k"\n', "missing '=' after quoted key"),
-    ('build\t"k"x=1\n', "unexpected character"),
-    ('build\t"k=1\n', "invalid quoted key"),
-    ('build\tk="v\n', "invalid quoted value"),
+    ("mod\tonly\n", "module needs a path, a version and an optional checksum, not 1 fields"),
+    ("dep\ta\tb\tc\td\n", "dependency needs a path, a version and an optional checksum, not 4 fields"),
+    ("=>\ta\tb\tc\n", "does not follow a module line"),
+    ("dep\ta\tv1\n=>\ta\tv2\th1:x\n=>\tb\tv3\th1:y\n", "line 3: the replacement does not follow a module"),
+    ("dep\ta\tv1\n=>\ta\tb\n", "replacement needs a path, a version and a checksum, not 2 fields"),
+    ("build\t\n", "is empty"),
+    ("build\t=x\n", "no key before '='"),
+    ("build\tkey\n", "no '=' after its key"),
+    ("build\tk y=v\n", "key 'k y' must be quoted"),
+    ("build\tk=v w\n", "value 'v w' must be quoted"),
+    ('build\t"k"\n', "no '=' after its quoted key"),
+    ('build\t"k"x=1\n', "unexpected character 'x'"),
+    ('build\t"k=1\n', "quoted build setting key is not a valid Go string literal"),
+    ('build\tk="v\n', "quoted build setting value is not a valid Go string literal"),
 ])
-def test_modinfo_errors_match_go(text, message):
+def test_modinfo_errors(text, message):
     with pytest.raises(ParseError, match=message):
         parse_modinfo(text)
+
+
+def test_dependency_and_setting_counts_are_capped():
+    from go_recover.core.buildinfo import MAX_DEPS, MAX_SETTINGS
+
+    deps = "".join(f"dep\tm{i}\tv1\n" for i in range(MAX_DEPS))
+    assert len(parse_modinfo(deps).deps) == MAX_DEPS
+    with pytest.raises(LimitError, match="dependencies"):
+        parse_modinfo(deps + "dep\tone/more\tv1\n")
+    settings = "".join(f"build\tk{i}=v\n" for i in range(MAX_SETTINGS))
+    assert len(parse_modinfo(settings).settings) == MAX_SETTINGS
+    with pytest.raises(LimitError, match="build settings"):
+        parse_modinfo(settings + "build\tlast=v\n")
 
 
 def test_quoted_keys_and_values():
@@ -148,20 +166,20 @@ def test_quoted_keys_and_values():
 def test_main_module_replacement_and_double_newline():
     text = format_modinfo("p", Module("m", "v1", replace=Module("n", "v2", "h1:x")), (),
                           [("k", "v")])
-    assert text == "path\tp\nmod\tm\tv1\n=>\tn\tv2\th1:x\n\nbuild\tk=v\n"  # BuildInfo.String's empty line
+    assert text == "path\tp\nmod\tm\tv1\n=>\tn\tv2\th1:x\n\nbuild\tk=v\n"  # the blank line Go writes too
     info = parse_modinfo(text)
     assert info.main == Module("m", "v1", "", Module("n", "v2", "h1:x"))
 
 
 def test_format_round_trip_property():
-    """Like Go's FuzzParseBuildInfoRoundTrip: parse(format(parse(s))) == parse(s)."""
+    """Random module info survives format -> parse -> format unchanged."""
     rng = random.Random(42)
     alphabet = "abcXYZ019 =\t\"`\\\n.-_/@é"
     for _ in range(2000):
         settings = [("".join(rng.choice(alphabet) for _ in range(rng.randrange(1, 6))),
                      "".join(rng.choice(alphabet) for _ in range(rng.randrange(0, 8)))) for _ in range(3)]
         settings = [(k.replace("\n", "").replace("\t", "") or "k", v) for k, v in settings]
-        # a replaced module's own sum is not written (BuildInfo.String), so it is empty here
+        # a replaced module's own checksum is not written, so it is empty here
         deps = [Module(f"dep{i}.example/x", f"v{i}.0.0", "", Module(f"rep{i}", "v9", "h1:r"))
                 if rng.random() < 0.3 else Module(f"dep{i}.example/x", f"v{i}.0.0", f"h1:{i}") for i in range(3)]
         main = Module("main.example/m", "v1.0.0", "h1:m") if rng.random() < 0.8 else None
@@ -232,3 +250,58 @@ def test_framing():
 ])
 def test_go_versions(text, expected):
     assert parse_go_version(text) == expected
+
+
+# --------------------------------------------------------------------------- hostile inputs: linear work
+
+
+def test_module_info_line_count_is_capped():
+    from go_recover.core.buildinfo import MAX_MODINFO_LINES
+
+    started = time.monotonic()
+    with pytest.raises(LimitError, match="lines"):
+        parse_modinfo("\n" * 4_000_000)
+    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    assert parse_modinfo("\n" * MAX_MODINFO_LINES) == ModInfo()  # exactly at the cap is still read
+    text = "".join(f"dep\tm{i}\tv1.0.0\n=>\tr{i}\tv2.0.0\th1:x\n" for i in range(60_000))  # 120000 lines
+    started = time.monotonic()
+    info = parse_modinfo(text)
+    assert time.monotonic() - started < 30
+    assert len(info.deps) == 60_000 and info.deps[-1].replace == Module("r59999", "v2.0.0", "h1:x")
+    # the text after the final newline is ignored, and errors still name their line
+    assert parse_modinfo("path\tp\nmod\tm\tv1") == ModInfo(path="p")
+    with pytest.raises(ParseError, match="modinfo line 3"):
+        parse_modinfo("path\tp\n\nmod\tonly\n")
+    warning = buildinfo_from_strings("go1.22", "\n" * 4_000_000, framed=False).warnings[0]
+    assert warning.startswith("module info is malformed") and "lines" in warning
+
+
+def _find_modinfo_reference(data):
+    """``find_modinfo`` before the search remembered where no end sentinel is (kept to compare against)."""
+    pos = data.find(INFO_START)
+    while pos >= 0:
+        end = data.find(INFO_END, pos + 16, pos + 16 + (1 << 24) + 16)
+        if end >= pos + 16:
+            pos = data.rfind(INFO_START, pos, end)
+            text = strip_framing(bytes(data[pos:end + 16]))
+            if text or end == pos + 16:
+                return pos, text
+        pos = data.find(INFO_START, pos + 1)
+    return None
+
+
+def test_find_modinfo_matches_the_simple_search():
+    rng = random.Random(42)
+    pieces = [INFO_START, INFO_END, INFO_START[:7], INFO_END[9:], b"\n", b"path\tp\n", b"x", bytes(5),
+              frame_modinfo("mod\tm\tv1\n"), frame_modinfo("y")]
+    for _ in range(500):
+        data = b"".join(rng.choice(pieces) for _ in range(rng.randrange(0, 24)))
+        assert find_modinfo(data) == _find_modinfo_reference(data), data
+
+
+def test_find_modinfo_is_linear_without_an_end_sentinel():
+    data = INFO_START * ((512 << 10) // 16)
+    started = time.monotonic()
+    assert find_modinfo(data) is None
+    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    assert find_modinfo(data + frame_modinfo("path\tp\n")) == (len(data), "path\tp\n")

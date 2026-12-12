@@ -36,7 +36,7 @@ import enum
 from collections import deque
 from dataclasses import dataclass, field
 import struct
-from typing import AbstractSet, Callable, Deque, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import AbstractSet, Callable, Deque, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from .errors import AnalysisCancelled, LimitError, ParseError
 from .image import MemoryImage
@@ -63,6 +63,7 @@ __all__ = [
     "detect_map_layout",
     "detect_type_layout",
     "header_size",
+    "member_budget",
     "parse_itab",
     "parse_name",
     "parse_type",
@@ -137,6 +138,12 @@ MAX_METHODS = 1 << 16
 MAX_TYPES = 1 << 20
 MAX_NAME_LEN = 1 << 16
 MAX_ERRORS = 1 << 12
+#: Cancellation is polled whenever the decoded member count (fields, methods, parameters) crosses a multiple of this.
+_WORK_POLL = 1 << 16
+#: Field types :func:`detect_type_layout` examines at most while voting on the field offset encoding.
+_MAX_VOTE_FIELDS = 1 << 18
+#: Words :func:`pointers_into` unpacks per ``struct.unpack_from`` call (one call over a whole region holds the GIL).
+POINTER_SCAN_WINDOW = 1 << 17
 _ALIGNMENTS = frozenset(1 << i for i in range(9))
 _UNCOMMON_SIZE = 16
 _UNCOMMON_SIZE_17 = 8
@@ -457,18 +464,23 @@ def _text_off(ctx: TypeContext, off: int) -> Optional[int]:
 
 
 def short_type_name(name: str) -> str:
-    """``reflect.Type.Name`` of a type string: the part after the last ``.`` outside brackets, no ``*``."""
+    """The unqualified name of a type string (``*pkg.T[a.B]`` -> ``T[a.B]``).
+
+    The Go specification names an embedded field after this unqualified
+    type name: the text after the last ``.`` that is not inside the square
+    brackets of type arguments, without leading ``*``.
+    """
     name = name.lstrip("*")
     depth = 0
-    for i in range(len(name) - 1, -1, -1):
-        char = name[i]
-        if char == "]":
+    cut = -1
+    for index, char in enumerate(name):
+        if char == "[":
             depth += 1
-        elif char == "[":
-            depth -= 1
+        elif char == "]":
+            depth = max(0, depth - 1)
         elif char == "." and depth == 0:
-            return name[i + 1:]
-    return name
+            cut = index
+    return name[cut + 1:]
 
 
 def _embedded_name(ctx: TypeContext, type_addr: int) -> str:
@@ -661,34 +673,63 @@ def _uncommon_at(ctx: TypeContext, addr: int, pos: int) -> _Uncommon:
 
 @dataclass(frozen=True)
 class TypeCollection:
+    """``members_capped`` tells that the member budget (``max_members``) stopped the collection;
+    ``members`` is the work done against it (one per descriptor plus its fields, methods and parameters)."""
+
     types: Dict[int, GoType]
     errors: Dict[int, str]
     truncated: bool = False
+    members_capped: bool = False
+    members: int = 0
+
+
+def member_budget(max_types: int) -> int:
+    """Default cap on the fields, methods and parameters one collection decodes for ``max_types`` types.
+
+    Many descriptors can share one member array, which every one of them
+    decodes again, so the per-descriptor caps alone do not bound the work.
+    """
+    return max(1 << 20, 16 * max_types)
+
+
+def _member_count(parsed: GoType) -> int:
+    return (len(parsed.fields) + len(parsed.imethods) + len(parsed.methods) + len(parsed.params)
+            + len(parsed.results))
+
+
+def _crossed(before: int, after: int) -> bool:
+    """True when the work count passed a multiple of :data:`_WORK_POLL` (time to poll for cancellation)."""
+    return before // _WORK_POLL != after // _WORK_POLL
 
 
 def collect_types(ctx: TypeContext, roots: Iterable[int], *, max_types: int = MAX_TYPES,
                   should_cancel: Optional[Callable[[], bool]] = None,
-                  skip: Optional[AbstractSet[int]] = None) -> TypeCollection:
+                  skip: Optional[AbstractSet[int]] = None, max_members: Optional[int] = None) -> TypeCollection:
     """Parse ``roots`` and every type reachable from them (breadth first, no recursion).
 
     Unparseable descriptors are recorded in ``errors`` (at most
     ``MAX_ERRORS``); ``truncated`` tells that ``max_types`` was reached.
     Addresses in ``skip`` (types collected before) are neither parsed nor followed.
+    ``max_members`` (default :func:`member_budget`) caps the fields, methods
+    and parameters decoded in all; reaching it stops the collection with
+    ``members_capped`` set.
     """
-    queue: Deque[int] = deque(roots)
+    budget = member_budget(max_types) if max_members is None else max_members
     seen = set(skip) if skip else set()
+    queue: Deque[int] = deque()
+    for root in roots:
+        if root and root not in seen:
+            seen.add(root)
+            queue.append(root)
     types: Dict[int, GoType] = {}
     errors: Dict[int, str] = {}
-    truncated = False
-    steps = 0
+    truncated = capped = False
+    steps = work = 0
     while queue:
-        addr = queue.popleft()
-        if not addr or addr in seen:
-            continue
-        seen.add(addr)
         if len(types) >= max_types:
             truncated = True
             break
+        addr = queue.popleft()
         steps += 1
         if should_cancel is not None and steps % 1024 == 0 and should_cancel():
             raise AnalysisCancelled("type recovery cancelled")
@@ -699,10 +740,18 @@ def collect_types(ctx: TypeContext, roots: Iterable[int], *, max_types: int = MA
                 errors[addr] = str(exc)
             continue
         types[addr] = parsed
+        before = work
+        work += 1 + _member_count(parsed)
+        if should_cancel is not None and _crossed(before, work) and should_cancel():
+            raise AnalysisCancelled("type recovery cancelled")
+        if work > budget:
+            capped = True
+            break
         for ref in parsed.references:
-            if ref not in seen:
+            if ref and ref not in seen:
+                seen.add(ref)
                 queue.append(ref)
-    return TypeCollection(types, errors, truncated)
+    return TypeCollection(types, errors, truncated, capped, work)
 
 
 def descriptor_size(parsed: GoType, ptrsize: int, layout: TypeLayout = TypeLayout()) -> int:
@@ -729,6 +778,7 @@ def walk_types(ctx: TypeContext, start: int, end: int, *, max_types: int = MAX_T
     p = ctx.ptrsize
     addr = start
     found: List[int] = []
+    work = 0
     while addr < end:
         addr = _align(addr, p)
         if addr >= end:
@@ -741,13 +791,44 @@ def walk_types(ctx: TypeContext, start: int, end: int, *, max_types: int = MAX_T
             parsed = parse_type_at(ctx, addr)
         except ParseError as exc:
             return found, f"undecodable type descriptor at {addr:#x}: {exc}"
+        before = work
+        work += 1 + _member_count(parsed)
+        if should_cancel is not None and _crossed(before, work) and should_cancel():
+            raise AnalysisCancelled("type walk cancelled")
         found.append(addr)
         addr += descriptor_size(parsed, p, ctx.layout)
     return found, None
 
 
-def walk_itabs(image: MemoryImage, ctx: TypeContext, start: int, length: int, *, max_itabs: int = MAX_TYPES
-               ) -> Tuple[List[int], Optional[str]]:
+def _interface_method_count(ctx: TypeContext, addr: int) -> int:
+    """The method count of the interface descriptor at ``addr``, with :func:`parse_type_at`'s checks but no names.
+
+    ``abi.ITab.Size`` only needs ``len(Inter.Methods)``; decoding every
+    method name of an interface that thousands of itabs share is not needed.
+    """
+    p = ctx.ptrsize
+    r = ctx.reader
+    hdr = header_size(p)
+    offset = ctx.offset_of(addr, hdr + 4 * p)
+    size, ptrdata = r.ptr(offset), r.ptr(offset + p)
+    align, field_align, raw_kind = r.u8(offset + 2 * p + 5), r.u8(offset + 2 * p + 6), r.u8(offset + 2 * p + 7)
+    if raw_kind & KIND_MASK != Kind.Interface:
+        raise ParseError("the itab interface is not an interface type", addr)
+    if align not in _ALIGNMENTS or field_align not in _ALIGNMENTS:
+        raise ParseError(f"implausible alignment {align}/{field_align}", addr)
+    if ptrdata > size:
+        raise ParseError("ptrdata exceeds the type size", addr)
+    k = offset + hdr
+    methods_ptr, count, cap = r.ptr(k + p), r.ptr(k + 2 * p), r.ptr(k + 3 * p)
+    if count > cap or count > MAX_METHODS:
+        raise ParseError(f"interface method slice {count}/{cap} is invalid", addr)
+    if count:
+        ctx.offset_of(methods_ptr, count * _IMETHOD_SIZE)
+    return count
+
+
+def walk_itabs(image: MemoryImage, ctx: TypeContext, start: int, length: int, *, max_itabs: int = MAX_TYPES,
+               should_cancel: Optional[Callable[[], bool]] = None) -> Tuple[List[int], Optional[str]]:
     """The itabs laid out back to back in ``[start, start + length)`` (Go 1.27+ ``itaboffset``/``itabsize``).
 
     ``abi.ITab.Size``: an itab whose ``fun[0]`` is 0 (the type does not
@@ -758,14 +839,23 @@ def walk_itabs(image: MemoryImage, ctx: TypeContext, start: int, length: int, *,
     _hash_at, fun_at = ctx.layout.itab_offsets(p)
     addr, end = start, start + length
     found: List[int] = []
+    counts: Dict[int, Union[int, ParseError]] = {}
     while addr + fun_at + p <= end:
         if len(found) >= max_itabs:
             return found, f"stopped after {max_itabs} itabs"
+        if should_cancel is not None and len(found) % 1024 == 1023 and should_cancel():
+            raise AnalysisCancelled("itab walk cancelled")
         try:
-            inter = parse_type_at(ctx, image.ptr(addr))
-            if inter.kind != Kind.Interface:
-                raise ParseError("the itab interface is not an interface type", addr)
-            slots = len(inter.imethods) if image.ptr(addr + fun_at) and inter.imethods else 1
+            inter = image.ptr(addr)
+            if inter not in counts:
+                try:
+                    counts[inter] = _interface_method_count(ctx, inter)
+                except ParseError as exc:
+                    counts[inter] = exc
+            count = counts[inter]
+            if isinstance(count, ParseError):
+                raise ParseError(count.message, count.offset)
+            slots = count if image.ptr(addr + fun_at) and count else 1
         except ParseError as exc:
             return found, f"undecodable itab at {addr:#x}: {exc}"
         found.append(addr)
@@ -847,6 +937,24 @@ def _name_votes(ctx: TypeContext, addrs: Sequence[int]) -> Tuple[int, int]:
     return varint, legacy
 
 
+def _descriptor_size_at(ctx: TypeContext, addr: int) -> int:
+    """The size of the descriptor at ``addr``: :func:`parse_type_at`'s header checks and name, no member arrays."""
+    p = ctx.ptrsize
+    r = ctx.reader
+    offset = ctx.offset_of(addr, header_size(p))
+    size, ptrdata = r.ptr(offset), r.ptr(offset + p)
+    align, field_align, raw_kind = r.u8(offset + 2 * p + 5), r.u8(offset + 2 * p + 6), r.u8(offset + 2 * p + 7)
+    kind_value = raw_kind & KIND_MASK
+    if not Kind.Bool <= kind_value <= Kind.UnsafePointer:
+        raise ParseError(f"invalid type kind {raw_kind:#x}", addr)
+    if align not in _ALIGNMENTS or field_align not in _ALIGNMENTS:
+        raise ParseError(f"implausible alignment {align}/{field_align}", addr)
+    if ptrdata > size:
+        raise ParseError("ptrdata exceeds the type size", addr)
+    _name_at(ctx, ctx.types_offset + r.i32(offset + 4 * p + 8))
+    return size
+
+
 def _fields_fit(ctx: TypeContext, parsed: GoType) -> bool:
     """True if the fields start at 0, are in order and do not overlap (using their types' sizes)."""
     if len(parsed.fields) < 2 or parsed.fields[0].offset != 0:
@@ -854,23 +962,30 @@ def _fields_fit(ctx: TypeContext, parsed: GoType) -> bool:
     sizes = []
     for item in parsed.fields:
         try:
-            sizes.append(parse_type_at(ctx, item.type_addr).size)
+            sizes.append(_descriptor_size_at(ctx, item.type_addr))
         except ParseError:
             return False
     bounds = [f.offset for f in parsed.fields[1:]] + [parsed.size]
     return all(item.offset + size <= bound for item, size, bound in zip(parsed.fields, sizes, bounds))
 
 
-def _field_votes(ctx: TypeContext, addrs: Sequence[int]) -> Tuple[int, int]:
+def _field_votes(ctx: TypeContext, addrs: Sequence[int], max_fields: int = _MAX_VOTE_FIELDS) -> Tuple[int, int]:
+    """Votes for plain and shifted field offsets; stops once ``max_fields`` field types have been examined."""
     plain = shifted = 0
+    examined = 0
     for addr in addrs:
+        if examined >= max_fields:
+            break
         fits = []
         for shift in (False, True):
             probe = ctx.with_layout(ctx.layout.replace(shifted_field_offsets=shift))
             try:
-                fits.append(_fields_fit(probe, parse_type_at(probe, addr)))
+                parsed = parse_type_at(probe, addr)
             except ParseError:
                 fits.append(False)
+                continue
+            examined += len(parsed.fields)
+            fits.append(_fields_fit(probe, parsed))
         if fits == [True, False]:
             plain += 1
         elif fits == [False, True]:
@@ -1012,19 +1127,23 @@ def valid_descriptor(ctx: TypeContext, addr: int) -> Optional[GoType]:
 
 def sweep_types(ctx: TypeContext, *, max_types: int = MAX_TYPES,
                 should_cancel: Optional[Callable[[], bool]] = None,
-                known: Optional[AbstractSet[int]] = None) -> List[int]:
+                known: Optional[AbstractSet[int]] = None, max_members: Optional[int] = None) -> List[int]:
     """Addresses of every pointer-aligned position of the type region holding a :func:`valid_descriptor`.
 
     The sweep resumes after the fixed header of each descriptor it accepts
     (descriptors do not overlap) and skips ``known`` descriptors the same way.
+    Cancellation is polled before every full validation; the members of the
+    accepted descriptors count against ``max_members`` (default
+    :func:`member_budget`) and the sweep stops when it is spent.
     """
     p = ctx.ptrsize
     hdr = header_size(p)
+    budget = member_budget(max_types) if max_members is None else max_members
     found: List[int] = []
     start = ctx.types_offset + (-(ctx.base + ctx.types_offset)) % p
     offset = start
     end = len(ctx.data) - hdr
-    steps = 0
+    steps = work = 0
     while offset <= end and len(found) < max_types:
         steps += 1
         if should_cancel is not None and steps % 65536 == 0 and should_cancel():
@@ -1033,19 +1152,28 @@ def sweep_types(ctx: TypeContext, *, max_types: int = MAX_TYPES,
         if known is not None and addr in known:
             offset += hdr
             continue
-        if _quick_header(ctx, offset) and valid_descriptor(ctx, addr) is not None:
-            found.append(addr)
-            offset += hdr
-            continue
+        if _quick_header(ctx, offset):
+            if should_cancel is not None and should_cancel():
+                raise AnalysisCancelled("type sweep cancelled")
+            parsed = valid_descriptor(ctx, addr)
+            if parsed is not None:
+                found.append(addr)
+                work += 1 + _member_count(parsed)
+                if work > budget:
+                    break
+                offset += hdr
+                continue
         offset += p
     return found
 
 
 def pointers_into(data: Buffer, base: int, lo: int, hi: int, *, ptrsize: int = 8, big_endian: bool = False,
-                  limit: int = MAX_TYPES) -> List[int]:
+                  limit: int = MAX_TYPES, should_cancel: Optional[Callable[[], bool]] = None,
+                  window: int = POINTER_SCAN_WINDOW) -> List[int]:
     """Distinct pointer-aligned words of ``data`` (mapped at ``base``) whose value is in ``[lo, hi)``.
 
-    Values must be pointer-aligned too; the result is sorted.
+    Values must be pointer-aligned too; the result is sorted.  The words are
+    unpacked ``window`` at a time and ``should_cancel`` is polled in between.
     """
     if ptrsize not in (4, 8):
         raise ValueError("pointer size must be 4 or 8")
@@ -1053,6 +1181,13 @@ def pointers_into(data: Buffer, base: int, lo: int, hi: int, *, ptrsize: int = 8
     count = max(0, (len(data) - first) // ptrsize)
     if not count:
         return []
-    words = struct.unpack_from(f"{'>' if big_endian else '<'}{count}{'Q' if ptrsize == 8 else 'I'}", data, first)
-    found = {w for w in words if lo <= w < hi and not w % ptrsize}
+    step = max(1, window)
+    order, code = ">" if big_endian else "<", "Q" if ptrsize == 8 else "I"
+    found = set()
+    for index in range(0, count, step):
+        if index and should_cancel is not None and should_cancel():
+            raise AnalysisCancelled("pointer scan cancelled")
+        size = min(step, count - index)
+        words = struct.unpack_from(f"{order}{size}{code}", data, first + index * ptrsize)
+        found.update(w for w in words if lo <= w < hi and not w % ptrsize)
     return sorted(found)[:limit]

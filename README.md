@@ -8,6 +8,13 @@ All commands are in the `Plugins > Go Metadata Recovery` menu; the settings are
 under `Settings > Go Metadata Recovery` (keys `go_recover.*`); log messages
 come from the `Go Metadata Recovery` logger.
 
+## Installation
+
+Install it from the Extension Manager (`Plugins > Manage Extensions`), or copy
+(or clone) this repository into the Binary Ninja user plugin directory
+(`Plugins > Open Plugin Folder...`) and restart Binary Ninja. It needs Binary
+Ninja build 10601 or later with Python 3 and no other packages.
+
 ## Features
 
 - Finds the Go pclntab from a `.gopclntab`/`__gopclntab` style section or by
@@ -57,24 +64,25 @@ come from the `Go Metadata Recovery` logger.
 
 | Command | What it does |
 |---|---|
-| Recover All | Everything below that changes the view: functions, comments, types and runtime data. |
-| Recover Functions | Creates, names and comments the Go functions and marks no-return functions. |
-| Recover Types | Defines the struct types; names and types the descriptors, itabs and runtime data. |
-| Show Build Info | Shows the Go version, main module, dependencies and build settings. |
-| Show Report (No Changes) | Analyzes the Go metadata and reports it without changing the view. |
-| Export Metadata... | Saves functions (with source file and line), types, itabs and build info as JSON; a `.mod` or `.txt` name saves the dependencies as `go.mod` text. |
-| Annotate Source Lines | Comments every Go source line change of the current function (function context menu). |
-| Annotate Source Lines (All Functions) | The same for every function that starts at a Go function entry (asks first, with the number of functions). |
-| Remove [go-recover] Comments | Removes every `[go-recover]` comment line (asks first; other comment text stays). |
+| `Plugins > Go Metadata Recovery > Recover All` | Everything below that changes the view: functions, comments, types and runtime data. |
+| `Plugins > Go Metadata Recovery > Recover Functions` | Creates, names and comments the Go functions and marks no-return functions. |
+| `Plugins > Go Metadata Recovery > Recover Types` | Defines the struct types; names and types the descriptors, itabs and runtime data. |
+| `Plugins > Go Metadata Recovery > Show Build Info` | Shows the Go version, main module, dependencies and build settings. |
+| `Plugins > Go Metadata Recovery > Show Report (No Changes)` | Analyzes the Go metadata and reports it without changing the view. |
+| `Plugins > Go Metadata Recovery > Export Metadata...` | Saves functions (with source file and line), types, itabs and build info as JSON; a `.mod` or `.txt` name saves the dependencies as `go.mod` text. |
+| `Plugins > Go Metadata Recovery > Annotate Source Lines` | Comments every Go source line change of the current function (also in the function context menu). |
+| `Plugins > Go Metadata Recovery > Annotate Source Lines (All Functions)` | The same for every function that starts at a Go function entry (asks first, with the number of functions). |
+| `Plugins > Go Metadata Recovery > Remove [go-recover] Comments` | Removes every `[go-recover]` comment line (asks first; other comment text stays). |
 
 Notes:
 
 - Each command decodes only what it needs. The report of Recover Types says
   "not decoded by this command" for the functions (with the count the pclntab
   lists) instead of showing zero; Recover Functions does the same for types.
-- Every command that reads the view runs as a background task with progress
-  and Cancel (annotating one function whose pclntab is already known runs at
-  once). Cancelling while changes are applied undoes all changes of that run.
+- Every command runs as a background task with progress and Cancel (also
+  Annotate Source Lines on one function, which does not read the view again
+  when the pclntab is already known). Cancelling while changes are applied
+  undoes all changes of that run.
   All changes of one command are a single undo step. While one command runs on a view, another
   one on the same view is refused with a message (nothing runs twice).
 - After a recovery command, the analysis is kept for the session, so Annotate
@@ -113,14 +121,21 @@ Settings:
 
 ### Scripting
 
-Recovery stores a summary in the view metadata under `go_recover`:
+Recovery stores a summary in the view metadata under `go_recover.state`:
 
 ```python
-info = bv.query_metadata("go_recover")
+info = bv.query_metadata("go_recover.state")
 info["go_version"], info["functions"], info["pclntab"], info["moduledata"]
 ```
 
-Keys: `go_version`, `go_version_source`, `functions`, `types`, `itabs`,
+Earlier releases stored the same summary under `go_recover`. Such an entry
+is still read (by Annotate Source Lines and the automatic run), and the next
+recovery command moves it to `go_recover.state`, so a saved database keeps
+what it knew.
+
+Keys: `format` (the layout version of this summary, currently 1; Annotate
+Source Lines ignores entries of a newer layout), `go_version`,
+`go_version_source`, `functions`, `types`, `itabs`,
 `warnings`, `decoded` (the parts the last command decoded), `pclntab`,
 `pclntab_version`, `pclntab_nfunc`, `text_start`, `text_sections` (only for
 several text sections), `moduledata`, `moduledata_layout`, `gofunc`,
@@ -132,27 +147,83 @@ file: `from go_recover.core.recover import analyze_file` and
 `analyze_file(open(path, "rb").read())` (ELF relative relocations and Mach-O
 chained fixups are applied; `arch="arm64"` picks a fat Mach-O slice).
 
+## Limitations
+
+- Programs built before Go 1.2 are not supported: their symbol table predates
+  the pclntab format this plugin reads.
+- Types, itabs and `runtime.firstmoduledata` are decoded for the moduledata
+  layouts of Go 1.7 through 1.27, so no types are recovered from programs
+  built by Go 1.2 to 1.6, and a later Go release that changes these layouts
+  again needs an update of this plugin.
+- Names are recovered as the binary stores them; names that an obfuscator
+  replaced (for example garble's hashed names) stay obfuscated.
+- Function signatures (parameter and result types) and local variable names
+  are not set.
+- The work is bounded so that crafted files cannot stall Binary Ninja: at
+  most 4096 line comments per function, the `maxTypes` setting, at most
+  300,000 typed data variables per command, and at most 2 GiB of file-backed
+  segment data per view (further segments are skipped with a log message).
+
+## Prior art
+
+Recovering function names, types and build information from the runtime
+metadata of Go programs is well-established work, and this plugin builds on
+what others explored, documented and shared before. We are sincerely grateful
+to the authors of these projects. This plugin is only a small, partial helper
+that brings part of that work into Binary Ninja; the projects below have been
+used and refined by many analysts, and they are the natural place to turn
+for work outside Binary Ninja or where this plugin falls short.
+
+- [GoReSym](https://github.com/mandiant/GoReSym) by Mandiant (MIT License),
+  a standalone Go symbol parser that extracts the build information,
+  function metadata, types and interfaces of Go programs.
+- [redress](https://github.com/goretk/redress) by Joakim Kennedy (AGPL-3.0),
+  a tool for analyzing stripped Go binaries, built on his
+  [GoRE](https://github.com/goretk/gore) library (AGPL-3.0).
+- [IDAGolangHelper](https://github.com/sibears/IDAGolangHelper) by sibears
+  (the repository declares no license), which renames functions and recovers
+  types of Go binaries in IDA Pro.
+- [Ghidra](https://github.com/NationalSecurityAgency/ghidra) by the National
+  Security Agency (Apache-2.0), whose Go support analyzes Go binaries.
+
+The formats themselves are described by the [Go](https://github.com/golang/go)
+project (The Go Authors, BSD-3-Clause): its runtime sources, the `debug/gosym`
+and `debug/buildinfo` packages and the "Go 1.2 Runtime Symbol Information"
+design document. Our thanks go to The Go Authors as well.
+
+No code from these projects is used; this implementation follows the public
+Go runtime, `debug/gosym` and `debug/buildinfo` documentation and sources.
+This plugin is not affiliated with or endorsed by any of these projects or
+their authors. If a credit here is incomplete or inaccurate, please open an
+issue and it will be corrected.
+
 ## Development
 
 The core parsers in `go_recover/core/` use only the Python standard library.
 The tests replace Binary Ninja with a stub of its Python API
-(`tests/fake_binaryninja`), so no Binary Ninja installation is needed:
+(`tests/fake_binaryninja`), so no Binary Ninja installation is needed. These
+are the commands CI runs (on Linux, Windows and macOS with Python 3.10-3.13);
+the last one fails when the core's line and branch coverage drops below 90%:
 
 ```
-python -m pip install pytest
-python -m pytest tests/
+python -m pip install pytest "coverage[toml]"
+python -m coverage run -m pytest tests/ -v
+python -m coverage report
 ```
 
-Tests that need a local Binary Ninja installation are skipped when it is not
-available. The checks against real Go executables are opt-in, because their
-results depend on whatever builds happen to be installed:
-`GO_RECOVER_REAL_BINARIES=1` checks the Go programs found in common install
-locations (GitHub CLI, Docker Desktop's tools, a Go toolchain), and
-`GO_RECOVER_SAMPLES=<dir>` checks every executable below a directory.
+Tests that depend on the machine are skipped unless they are switched on:
+
+| Variable | Effect |
+|---|---|
+| `GO_RECOVER_REAL_BINARIES=1` | Checks the Go programs found in common install locations (GitHub CLI, Docker Desktop's tools, a Go toolchain); the results depend on whatever builds happen to be installed. |
+| `GO_RECOVER_SAMPLES=<dir>` | Checks every executable below a directory. |
+| `BN_PYTHON_API=<dir>` | The directory that contains a Binary Ninja installation's `binaryninja/` Python package; the API conformance test compares the stub with it (the usual install locations are tried without it, and the test is skipped when none is found). |
 
 ## License
 
-MIT License, Copyright (c) 2026 Kazuma Matsumoto. See `LICENSE`.
+The test fixtures are generated by the tests themselves; no third-party
+binaries or test data are bundled (see `tests/data/PROVENANCE.md`). The
+structure layouts and constants the parsers use come from the public Go
+sources (The Go Authors, BSD-3-Clause); no Go code is included.
 
-`tests/data/pcln115.gz` is taken from the Go source tree and is distributed
-under the Go project's license; see `tests/data/PROVENANCE.md`.
+MIT, see [LICENSE](LICENSE).

@@ -43,8 +43,8 @@ def test_report_of_nothing():
     md = metadata_markdown(meta)
     assert "| pclntab | not found |" in md and "## Warnings" in md and "does not look like a Go binary" in md
     assert "warning: no pclntab found" in metadata_plaintext(meta)
-    assert metadata_summary(meta) == {"go_version": "", "go_version_source": "", "functions": 0, "types": 0,
-                                      "itabs": 0, "warnings": ["no pclntab found"],
+    assert metadata_summary(meta) == {"format": 1, "go_version": "", "go_version_source": "", "functions": 0,
+                                      "types": 0, "itabs": 0, "warnings": ["no pclntab found"],
                                       "decoded": ["buildinfo", "functions", "itabs", "pclntab", "types"]}
 
 
@@ -177,6 +177,17 @@ def test_gomod_text():
     assert "\tlocal v1 => ../x\n" in text and "built with" not in text
     assert gomod_text(BuildInfo("go1.20", path="p")).splitlines() == ["module p", "", "// built with go1.20"]
     assert "\\u0007" in gomod_text(BuildInfo("go1.20", deps=(Module("a\x07", "v1"),)))
+
+
+def test_gomod_tokens_above_the_basic_multilingual_plane():
+    """``\\u`` takes exactly four hex digits in Go: U+1F600 needs ``\\U0001f600``."""
+    from go_recover.core.buildinfo import go_unquote
+    from go_recover.core.report import _mod_token
+
+    assert _mod_token("a\U0001F600") == '"a\\U0001f600"'
+    assert _mod_token("caf\u00e9") == '"caf\\u00e9"' and _mod_token("plain/path") == "plain/path"
+    for text in ("a\U0001F600", "\U0010FFFF x", "\u00e9\U0001F600\"q\\", "tab\tnew\nline"):
+        assert go_unquote(_mod_token(text)) == text
 
 
 def test_metadata_export():

@@ -22,6 +22,7 @@ from .types import Kind
 __all__ = [
     "COMMENT_PREFIX",
     "EXPORT_FORMAT",
+    "SUMMARY_FORMAT",
     "buildinfo_markdown",
     "buildinfo_plaintext",
     "buildinfo_report",
@@ -42,6 +43,8 @@ MAX_ROWS = 2000
 TOP_PACKAGES = 30
 #: Version of the :func:`metadata_export` layout.
 EXPORT_FORMAT = 1
+#: Version of the :func:`metadata_summary` layout (stored in the view metadata as ``format``).
+SUMMARY_FORMAT = 1
 _MD_SPECIAL = "\\`*_[]{}()#+!|~"
 
 
@@ -313,15 +316,19 @@ def _mod_token(text: str) -> str:
             out.append("\\" + char)
         elif 0x20 <= ord(char) < 0x7F:
             out.append(char)
-        else:
-            out.append(f"\\u{ord(char):04x}")
+        else:  # \u takes exactly four hex digits: code points above U+FFFF need \U and eight
+            out.append(f"\\U{ord(char):08x}" if ord(char) > 0xFFFF else f"\\u{ord(char):04x}")
     out.append('"')
     return "".join(out)
 
 
 def metadata_summary(meta: GoMetadata, *, max_deps: int = 500) -> Dict[str, object]:
-    """A compact dict of strings, integers and lists (suitable for Binary Ninja metadata)."""
+    """A compact dict of strings, integers and lists (suitable for Binary Ninja metadata).
+
+    ``format`` is :data:`SUMMARY_FORMAT`; readers ignore entries of a newer format.
+    """
     summary: Dict[str, object] = {
+        "format": SUMMARY_FORMAT,
         "go_version": meta.go_version or "",
         "go_version_source": meta.go_version_source,
         "functions": len(meta.functions),

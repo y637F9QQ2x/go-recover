@@ -34,12 +34,12 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass, fields as dc_fields
-from typing import Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 from .arch import Arch, resolve_arch
-from .errors import ParseError
+from .errors import AnalysisCancelled, ParseError
 from .pclntab import MAX_FUNCS, PclnHeader, PclnVersion
-from .reader import Buffer, ByteReader
+from .reader import Buffer, ByteReader, find_all
 
 __all__ = [
     "LAYOUTS",
@@ -71,6 +71,10 @@ _MAX_POINTER_HITS = 4096
 _MAX_SCAN_HITS = 64
 #: How far funcnametab may start after the pcHeader (the header is at most 8 + 8 * 8 bytes).
 _MAX_HEADER_GAP = 0x100
+#: Positions :func:`scan_moduledata` unpacks per ``struct.unpack_from`` call (one call over a whole region holds
+#: the GIL), and the words its shape test looks at from each position.
+SCAN_WINDOW_WORDS = 1 << 17
+_SHAPE_WORDS = 19
 
 
 @dataclass(frozen=True)
@@ -396,23 +400,26 @@ def moduledata_score(md: ModuleData, header: Optional[PclnHeader] = None) -> int
     return score
 
 
-def _pointer_hits(data: Buffer, needle: bytes, base: int, align: int) -> Iterator[int]:
-    pos = data.find(needle)
+def _pointer_hits(data: Buffer, needle: bytes, base: int, align: int,
+                  check: Optional[Callable[[], None]] = None) -> Iterator[int]:
     hits = 0
-    while pos >= 0 and hits < _MAX_POINTER_HITS:
+    for pos in find_all(data, needle, check=check):
+        if hits >= _MAX_POINTER_HITS:
+            return
         if (base + pos) % align == 0:
             hits += 1
             yield pos
-        pos = data.find(needle, pos + 1)
 
 
 def moduledata_candidates(data: Buffer, pclntab_addr: int, arch: Union[None, str, Arch] = "amd64", *,
                           base: int = 0, version: Union[None, str, PclnVersion] = None,
                           go_version: Optional[Tuple[int, ...]] = None,
-                          header: Optional[PclnHeader] = None) -> List[Tuple[int, ModuleData]]:
+                          header: Optional[PclnHeader] = None,
+                          check: Optional[Callable[[], None]] = None) -> List[Tuple[int, ModuleData]]:
     """``(score, moduledata)`` for every layout at every position of ``data`` that points at ``pclntab_addr``.
 
-    Only candidates scoring at least :data:`MIN_SCORE` are returned, best first.
+    Only candidates scoring at least :data:`MIN_SCORE` are returned, best first.  The pointer search runs in
+    windows; ``check`` is called between them and may raise to stop it.
     """
     target = resolve_arch(arch)
     if header is not None and version is None:
@@ -420,7 +427,7 @@ def moduledata_candidates(data: Buffer, pclntab_addr: int, arch: Union[None, str
     layouts = candidate_layouts(version, go_version)
     needle = target.pack_ptr(pclntab_addr)
     found: List[Tuple[int, ModuleData]] = []
-    for pos in _pointer_hits(data, needle, base, target.ptrsize):
+    for pos in _pointer_hits(data, needle, base, target.ptrsize, check):
         for layout in layouts:
             try:
                 candidate = parse_moduledata(data, pos, arch=target, base=base, layout=layout)
@@ -567,7 +574,9 @@ _MODERN_LAYOUTS = ("go1.27", "go1.26", "go1.23", "go1.21", "go1.20", "go1.18", "
 
 
 def scan_moduledata(data: Buffer, arch: Union[None, str, Arch] = "amd64", *, base: int = 0,
-                    layouts: Optional[Sequence[str]] = None, max_hits: int = _MAX_SCAN_HITS) -> List[ModuleData]:
+                    layouts: Optional[Sequence[str]] = None, max_hits: int = _MAX_SCAN_HITS,
+                    should_cancel: Optional[Callable[[], bool]] = None,
+                    window: int = SCAN_WINDOW_WORDS) -> List[ModuleData]:
     """Moduledata candidates in ``data`` found by their shape alone (no pclntab address needed).
 
     For Go 1.16+ layouts the ``pcHeader`` pointer is followed by the
@@ -576,7 +585,8 @@ def scan_moduledata(data: Buffer, arch: Union[None, str, Arch] = "amd64", *, bas
     starts where pclntable does.  For older layouts ftab starts right after
     the ``nfunc`` word of the pclntable.  Every candidate must also score at
     least :data:`MIN_SCORE`; the best layout per position is returned, best
-    score first.
+    score first.  The words are unpacked ``window`` positions at a time (plus
+    the lookahead of the shape test) and ``should_cancel`` is polled in between.
     """
     target = resolve_arch(arch)
     p = target.ptrsize
@@ -585,35 +595,43 @@ def scan_moduledata(data: Buffer, arch: Union[None, str, Arch] = "amd64", *, bas
     legacy = [name for name in wanted if name in _LEGACY_LAYOUTS]
     first = (-base) % p
     count = max(0, (len(data) - first) // p)
-    words = struct.unpack_from(f"{'>' if target.big_endian else '<'}{count}{'Q' if p == 8 else 'I'}", data, first) \
-        if count else ()
+    positions = max(0, count - _SHAPE_WORDS)
+    step = max(1, window)
+    fmt = f"{'>' if target.big_endian else '<'}{{}}{'Q' if p == 8 else 'I'}"
     found: List[Tuple[int, ModuleData]] = []
-    for i in range(max(0, count - 19)):
-        head = words[i]
-        if not head or head % 4:
-            continue
-        names: Sequence[str] = ()
-        nxt = words[i + 1]
-        if modern and head < nxt <= head + _MAX_HEADER_GAP and words[i + 2] == words[i + 3] \
-                and words[i + 16] == words[i + 13] and words[i + 17] == words[i + 18] \
-                and nxt <= words[i + 4] <= words[i + 7] <= words[i + 10] <= words[i + 13]:
-            names = modern
-        elif legacy and nxt == words[i + 2] and words[i + 3] == head + 8 + p and words[i + 4] == words[i + 5]:
-            names = legacy
-        if not names:
-            continue
-        best: Optional[Tuple[int, ModuleData]] = None
-        for name in names:
-            try:
-                candidate = parse_moduledata(data, first + i * p, arch=target, base=base, layout=name)
-            except ParseError:
+    for start in range(0, positions, step):
+        if start and should_cancel is not None and should_cancel():
+            raise AnalysisCancelled("moduledata scan cancelled")
+        size = min(step, positions - start)
+        words = struct.unpack_from(fmt.format(size + _SHAPE_WORDS), data, first + start * p)
+        for j in range(size):
+            head = words[j]
+            if not head or head % 4:
                 continue
-            score = moduledata_score(candidate)
-            if score >= MIN_SCORE and (best is None or score > best[0]):
-                best = (score, candidate)
-        if best is not None:
-            found.append(best)
-            if len(found) >= max_hits:
-                break
+            names: Sequence[str] = ()
+            nxt = words[j + 1]
+            if modern and head < nxt <= head + _MAX_HEADER_GAP and words[j + 2] == words[j + 3] \
+                    and words[j + 16] == words[j + 13] and words[j + 17] == words[j + 18] \
+                    and nxt <= words[j + 4] <= words[j + 7] <= words[j + 10] <= words[j + 13]:
+                names = modern
+            elif legacy and nxt == words[j + 2] and words[j + 3] == head + 8 + p and words[j + 4] == words[j + 5]:
+                names = legacy
+            if not names:
+                continue
+            best: Optional[Tuple[int, ModuleData]] = None
+            for name in names:
+                try:
+                    candidate = parse_moduledata(data, first + (start + j) * p, arch=target, base=base, layout=name)
+                except ParseError:
+                    continue
+                score = moduledata_score(candidate)
+                if score >= MIN_SCORE and (best is None or score > best[0]):
+                    best = (score, candidate)
+            if best is not None:
+                found.append(best)
+                if len(found) >= max_hits:
+                    break
+        if len(found) >= max_hits:
+            break
     found.sort(key=lambda item: (-item[0], item[1].address))
     return [md for _score, md in found]

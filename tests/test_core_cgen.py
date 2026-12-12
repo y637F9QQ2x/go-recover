@@ -1,9 +1,12 @@
 """C declarations: exact Go offsets, dependency order, naming, and acceptance by the fake C parser."""
 
+import time
+
 import pytest
 
 import binaryninja as bn
 from go_recover.core.cgen import HELPER_NAMES, build_c_definitions
+from go_recover.core.errors import AnalysisCancelled
 from go_recover.core.types import GoField, GoIMethod, GoType, Kind, TypeContext, TypeLayout, collect_types
 from gofixtures import TypeBlob, sample_types
 
@@ -258,3 +261,133 @@ def test_helper_declarations():
     assert parsed[bn.QualifiedName("go_itab")].width == 16 and parsed[bn.QualifiedName("go_slice")].width == 12
     with pytest.raises(ValueError):
         helper_declarations(["go_nothing"], 8)
+
+
+# --------------------------------------------------------------------------- cyclic and deep types
+
+
+def test_a_self_referential_array_becomes_a_byte_array():
+    looped = GoType(0x60, Kind.Array, "[1]main.X", 8, elem=0x60, length=1, align=8)  # elem == itself
+    s = _struct(0x100, "main.S", 8, [GoField("f", 0x60, 0)])
+    defs = build_c_definitions({0x60: looped, 0x100: s})
+    assert [m.decl for m in defs.structs[0].members] == ["uint8_t f[0x8]"]
+
+
+def test_type_t_pointer_to_array_of_t_is_legal_go_and_does_not_recurse():
+    """``type T *[1]T`` used as a field, directly and through its array type."""
+    t = GoType(0x70, Kind.Pointer, "main.T", 8, tflag=4, elem=0x71)
+    arr = GoType(0x71, Kind.Array, "[1]main.T", 8, elem=0x70, length=1, align=8)
+    s = _struct(0x100, "main.S", 16, [GoField("t", 0x70, 0), GoField("a", 0x71, 8)])
+    defs = build_c_definitions({0x70: t, 0x71: arr, 0x100: s})
+    assert [(d.name, d.target) for d in defs.typedefs] == [("main.T", "void**")]
+    assert [m.decl for m in defs.structs[0].members] == ["`main.T` t", "`main.T` a[0x1]"]
+    view = bn.BinaryView(b"")
+    assert view.parse_types_from_string(defs.source).types[bn.QualifiedName("main.S")].width == 16
+
+
+def test_pointer_array_cycles_through_two_types():
+    """``*a -> [1]*b -> *b -> [1]*a``."""
+    pa = GoType(0x80, Kind.Pointer, "*[1]*b", 8, elem=0x81)
+    arr_a = GoType(0x81, Kind.Array, "[1]*b", 8, elem=0x82, length=1, align=8)
+    pb = GoType(0x82, Kind.Pointer, "*[1]*a", 8, elem=0x83)
+    arr_b = GoType(0x83, Kind.Array, "[1]*a", 8, elem=0x80, length=1, align=8)
+    s = _struct(0x100, "main.S", 16, [GoField("a", 0x80, 0), GoField("b", 0x83, 8)])
+    defs = build_c_definitions({t.address: t for t in (pa, arr_a, pb, arr_b, s)})
+    assert [m.decl for m in defs.structs[0].members] == ["void** a", "void** b[0x1]"]
+
+
+def test_a_chain_of_2000_nested_arrays_degrades_instead_of_recursing():
+    i8 = _basic(0x10, Kind.Int8, "int8", 1)
+    types = {0x10: i8}
+    for i in range(2000):
+        types[0x10000 + i] = GoType(0x10000 + i, Kind.Array, "[1]" * (2000 - i) + "int8", 1,
+                                    elem=0x10000 + i + 1 if i < 1999 else 0x10, length=1, align=1)
+    types[0x20000] = GoType(0x20000, Kind.Pointer, "*[1][1]...int8", 8, elem=0x10000)
+    types[0x100] = _struct(0x100, "main.S", 16, [GoField("c", 0x10000, 0), GoField("p", 0x20000, 8)])
+    defs = build_c_definitions(types)
+    assert [m.decl for m in defs.structs[0].members] == ["uint8_t c[0x1]", "uint8_t _pad_1[0x7]", "void* p"]
+    # nesting up to the limit keeps the element type
+    shallow = {0x10: i8, 0x100: _struct(0x100, "main.S", 1, [GoField("c", 0x10000, 0)])}
+    for i in range(10):
+        shallow[0x10000 + i] = GoType(0x10000 + i, Kind.Array, "x", 1, elem=0x10000 + i + 1 if i < 9 else 0x10,
+                                      length=1, align=1)
+    assert [m.decl for m in build_c_definitions(shallow).structs[0].members] == ["int8_t c" + "[0x1]" * 10]
+
+
+# --------------------------------------------------------------------------- many colliding names, many fields
+
+
+def test_20000_structs_with_one_name_build_in_linear_time():
+    i8 = _basic(0x10, Kind.Int8, "int8", 1)
+    types = {0x10: i8}
+    for i in range(20000):
+        types[0x1000 + i] = _struct(0x1000 + i, "a.T", 1, [GoField("A", 0x10, 0)], pkg="a")
+    for quoted in (True, False):
+        started = time.monotonic()
+        defs = build_c_definitions(types, quoted_names=quoted)
+        assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+        base = "a.T" if quoted else "a_T"
+        assert len(defs.structs) == 20000
+        assert {s.name for s in defs.structs} == {base} | {f"{base}_{k}" for k in range(2, 20001)}
+
+
+def test_colliding_names_are_unchanged():
+    """Golden output of the naming rules (recorded before the suffix counters existed)."""
+    i8 = _basic(0x10, Kind.Int8, "int8", 1)
+    types = {0x10: i8}
+    for i in range(5):
+        types[0x100 + i] = _struct(0x100 + i, "a.T", 8, [GoField("A", 0x10, 0)], pkg="a")
+    types[0x200] = _struct(0x200, "a.T_2", 8, [GoField("A", 0x10, 0)], pkg="a")
+    types[0x300] = _struct(0x300, "int", 8, [GoField("A", 0x10, 0)], pkg="a")
+    types[0x400] = _struct(0x400, "b.U", 9, [GoField(n, 0x10, k) for k, n in
+                                             enumerate(["x", "x", "x_2", "x", "int", "int", "_", "_", "x"])], pkg="a")
+    quoted = build_c_definitions(types)
+    assert sorted((hex(s.go_type), s.name, s.ref) for s in quoted.structs) == [
+        ("0x100", "a.T", "`a.T`"), ("0x101", "a.T_2", "`a.T_2`"), ("0x102", "a.T_3", "`a.T_3`"),
+        ("0x103", "a.T_4", "`a.T_4`"), ("0x104", "a.T_5", "`a.T_5`"), ("0x200", "a.T_2_2", "`a.T_2_2`"),
+        ("0x300", "int", "`int`"), ("0x400", "b.U", "`b.U`")]
+    plain = build_c_definitions(types, quoted_names=False)
+    assert sorted((hex(s.go_type), s.name, s.ref) for s in plain.structs) == [
+        ("0x100", "a_T", "a_T"), ("0x101", "a_T_2", "a_T_2"), ("0x102", "a_T_3", "a_T_3"),
+        ("0x103", "a_T_4", "a_T_4"), ("0x104", "a_T_5", "a_T_5"), ("0x200", "a_T_2_2", "a_T_2_2"),
+        ("0x300", "go_int", "go_int"), ("0x400", "b_U", "b_U")]
+    members = ["int8_t x", "int8_t x_2", "int8_t x_2_2", "int8_t x_3", "int8_t f_int", "int8_t f_int_2",
+               "int8_t _blank6", "int8_t _blank7", "int8_t x_4"]
+    for defs in (quoted, plain):
+        assert [m.decl for m in next(s for s in defs.structs if s.go_type == 0x400).members] == members
+
+
+def test_4096_fields_with_zero_size_fields_at_equal_offsets():
+    i64 = _basic(0x10, Kind.Int64, "int64", 8)
+    zero = GoType(0x11, Kind.Struct, "struct {}", 0, align=1, field_align=1)
+    fields = [GoField(f"z{k}", 0x11, 0) for k in range(2047)] + [GoField("A", 0x10, 0)]
+    fields += [GoField(f"y{k}", 0x11, 8) for k in range(2047)] + [GoField("B", 0x999, 8)]  # B's type is unknown
+    wide = _struct(0x100, "main.Wide", 16, fields)
+    # an unknown type at offset 0 is as large as the gap to the first field that starts after it
+    gap = _struct(0x200, "main.Gap", 16, [GoField("U", 0x999, 0)] + [GoField(f"z{k}", 0x11, 0) for k in range(100)]
+                  + [GoField("V", 0x10, 8)])
+    assert len(wide.fields) == 4096
+    started = time.monotonic()
+    defs = build_c_definitions({t.address: t for t in (i64, zero, wide, gap)})
+    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    by_name = {s.name: [m.decl for m in s.members] for s in defs.structs}
+    assert by_name["main.Wide"] == ["int64_t A", "uint8_t B[0x8]"]
+    assert by_name["main.Gap"] == ["uint8_t U[0x8]", "int64_t V"]
+
+
+def test_building_the_declarations_can_be_cancelled():
+    i64 = _basic(0x10, Kind.Int64, "int64", 8)
+    structs = {0x1000 + i: _struct(0x1000 + i, f"main.S{i:04}", 8, [GoField("A", 0x10, 0)]) for i in range(600)}
+    with pytest.raises(AnalysisCancelled):
+        build_c_definitions({0x10: i64, **structs}, should_cancel=lambda: True)
+    polls = []
+
+    def late():  # past the selection (two polls for 600 structs): the naming and layout loops poll too
+        polls.append(1)
+        return len(polls) > 3
+
+    with pytest.raises(AnalysisCancelled):
+        build_c_definitions({0x10: i64, **structs}, should_cancel=late)
+    assert len(build_c_definitions({0x10: i64, **structs}, should_cancel=lambda: False).structs) == 600
+    small = {0x10: i64, **dict(list(structs.items())[:200])}  # fewer than 256 structs: never interrupted
+    assert len(build_c_definitions(small, should_cancel=lambda: True).structs) == 200

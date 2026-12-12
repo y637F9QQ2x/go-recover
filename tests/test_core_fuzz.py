@@ -180,6 +180,22 @@ def test_fuzz_modinfo_text(rng_factory):
             pass
 
 
+def shared_array_types(structs: int = 16, fields: int = 256):
+    """Aggregate amplification seed: ``structs`` descriptors that all point at one array of ``fields`` fields."""
+    blob = TypeBlob(0x460000)
+    types = {"int": blob.basic("Int", 8, "int")}
+    field_name = blob.name("F")
+    pkg = blob.name("main", exported=False)
+    blob.buf += bytes(-len(blob.buf) % 8)
+    fields_at = blob.end
+    blob.buf += struct.pack("<QQQ", blob.base + field_name, types["int"], 0) * fields
+    for i in range(structs):
+        data = blob._common("Struct", 8, "main.S", tflag=4)
+        data += blob._word(blob.base + pkg) + blob._word(fields_at) + blob._word(fields) + blob._word(fields)
+        types[f"main.S{i}"] = blob._place(data, f"main.S{i}")
+    return blob, types
+
+
 @pytest.fixture(scope="module")
 def type_blobs():
     blobs = []
@@ -188,6 +204,8 @@ def type_blobs():
                         shifted_offsets=minor <= 18, swiss_maps=minor >= 24)
         types = sample_types(blob)
         blobs.append((blob, types, TypeLayout.for_go_version((1, minor))))
+    blob, types = shared_array_types()
+    blobs.append((blob, types, TypeLayout()))
     return blobs
 
 
@@ -223,9 +241,12 @@ def test_fuzz_containers(rng_factory):
                 FSection(".gopclntab", 0x402000, b"P" * 32, "r", segment="__TEXT"),
                 FSection(".data", 0x403000, b"D" * 32, "rw", segment="__DATA")]
     thin = macho_file(sections)
+    # section names "/<digits>" index the PE string table; Unicode digits ("/\u00b2", "/\u0663") must not
+    unicode_digits = sections + [FSection("/\u00b2", 0x404000, b"U" * 8, "r"), FSection("/\u0663", 0x405000, b"V", "r"),
+                                 FSection(".long_section_name", 0x406000, b"W", "r")]
     files = [elf_file(sections), elf_file(sections, is64=False, big_endian=True, machine=8), pe_file(sections),
              pe_file(sections, is64=False, machine=0x14C), thin, macho_file(sections, is64=False, cputype=7),
-             fat_file([(0x01000007, thin)])]
+             fat_file([(0x01000007, thin)]), pe_file(unicode_digits)]
     for _ in range(ITERATIONS):
         data = mutate(rng, rng.choice(files))
         kind, container = deterministic(parse_container, data)
@@ -245,7 +266,10 @@ def test_fuzz_full_analysis(rng_factory):
             data = mutate(rng, s.data) if rng.random() < 0.5 else s.data
             regions.append(Region(s.addr, data, writable="w" in s.flags, executable="x" in s.flags))
         image = MemoryImage(regions, ptrsize=4 if go.version == "1.2" else 8)
-        first = analyze_image(image)
+        try:
+            first = analyze_image(image)
+        except ParseError as exc:  # the documented contract: only AnalysisCancelled leaves analyze_image
+            pytest.fail(f"analyze_image raised {exc!r}")
         assert analyze_image(image) == first  # deterministic, never raises
         assert len(first.functions) <= 64
 
@@ -276,7 +300,7 @@ def test_fuzz_fixups_in_containers(rng_factory):
     rng = rng_factory()
     seeds = [synthetic_go("elf", "1.20", pie=True).data, synthetic_go("macho", "1.20", chained=2).data,
              synthetic_go("macho", "1.20", chained=6).data]
-    for _ in range(ITERATIONS // 2):
+    for _ in range(ITERATIONS):
         data = mutate(rng, rng.choice(seeds))
         kind, result = deterministic(parse_container, data)
         if kind == "ok":
@@ -310,7 +334,7 @@ def test_fuzz_inline_trees_and_funcdata(rng_factory):
         f.funcdata = [None, None, None, 0x4B0000]
     seeds = [pclntab_fixture(v, funcs, text_start=0x401000, gofunc=0x4B0000, extra_names=["x.y"])
              for v in ("1.16", "1.18", "1.20")] + [pclntab_fixture("1.2", funcs, funcid_era=True)]
-    for _ in range(ITERATIONS // 2):
+    for _ in range(ITERATIONS):
         blob = mutate(rng, rng.choice(seeds))
         memory = rng.randbytes(rng.randrange(0, 200))
         kind, tab = outcome(parse_pclntab, blob, 0, text_start=0x401000, gofunc=0x4B0000,
@@ -331,7 +355,7 @@ def test_fuzz_type_sweep_and_validation(rng_factory):
     blob = TypeBlob(0x460000)
     types = sample_types(blob)
     seed = blob.bytes()
-    for _ in range(ITERATIONS // 4):
+    for _ in range(ITERATIONS):
         data = mutate(rng, seed)
         layout = rng.choice((TypeLayout(), TypeLayout(swiss_maps=None, map_hasher=None), TypeLayout(False, True)))
         ctx = TypeContext(data, 0x460000, 0, 8, False, layout, 0x401000)

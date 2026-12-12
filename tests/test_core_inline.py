@@ -204,14 +204,13 @@ def test_pcdata_and_funcdata_accessors():
     assert tab16.funcdata_address(far16, 3) is None
 
 
-def test_the_go115_vector_has_no_reachable_funcdata(pcln115=None):
-    """Real tables whose funcdata lies outside the parsed bytes decode lines without inline information."""
-    import gzip
-    from pathlib import Path
+def test_tables_whose_funcdata_is_unreachable_have_no_inline_information():
+    """Funcdata that lies outside the parsed bytes (no memory reader): lines decode without inline information."""
+    from gofixtures import HELLO_FUNCDATA, hello_go12_table
 
-    data = gzip.decompress((Path(__file__).resolve().parent / "data" / "pcln115.gz").read_bytes())
-    tab = parse_pclntab(data, 0)
+    tab = parse_pclntab(hello_go12_table(), 0)
     main = next(e for e in tab if e.name == "main.main")
+    assert tab.pcdata_offset(main, 2) != 0 and tab.funcdata_address(main, INL_FUNCDATA["1.2"]) == HELLO_FUNCDATA
     assert tab.inline_tree(main) is None and tab.source_ranges(main)
     assert all(not r.inlined for r in tab.source_ranges(main))
 

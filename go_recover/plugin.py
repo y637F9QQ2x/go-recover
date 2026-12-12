@@ -26,7 +26,7 @@ from .core.errors import AnalysisCancelled, ParseError
 from .core.pclntab import PclnTab, parse_pclntab
 from .core.recover import GoMetadata, RecoverOptions, analyze_image, load_pclntab
 from .core.moduledata import TextMap, TextSection
-from .core.report import (buildinfo_report, gomod_text, metadata_export, metadata_markdown, metadata_plaintext)
+from .core.report import buildinfo_report, gomod_text, metadata_export, metadata_markdown, metadata_plaintext
 
 __all__ = ["MENU", "SETTINGS_GROUP", "AnnotateTask", "BuildInfoTask", "ExportTask", "Options", "RecoverTask",
            "RemoveCommentsTask", "register"]
@@ -180,7 +180,9 @@ class Options:
 
 
 def _file_name(bv) -> str:
-    return Path(str(getattr(getattr(bv, "file", None), "filename", "") or "view")).name
+    # not Path(...).name: on Linux and macOS it does not split a Windows path at its backslashes
+    raw = str(getattr(getattr(bv, "file", None), "filename", "") or "view")
+    return raw.replace("\\", "/").rsplit("/", 1)[-1] or "view"
 
 
 def _view_title(bv) -> str:
@@ -316,7 +318,7 @@ class _Task(bn.BackgroundTaskThread):
         raise NotImplementedError
 
     def _analyze(self, options: RecoverOptions, scan_refs: bool = False) -> GoMetadata:
-        image = adapter.image_from_view(self.bv)
+        image = adapter.image_from_view(self.bv, cancelled=self._cancelled)
         roots = adapter.code_ref_roots(self.bv) if scan_refs else None
         meta = analyze_image(image, sections=adapter.section_hints(self.bv), options=options,
                              progress=self._progress, should_cancel=self._cancelled,
@@ -388,7 +390,8 @@ class RecoverTask(_Task):
                 layout = meta.type_layout
                 defs = build_c_definitions(meta.type_map(), p,
                                            itab=layout.itab_offsets(p) if layout is not None else None,
-                                           interfaces={i.interface for i in meta.itabs})
+                                           interfaces={i.interface for i in meta.itabs},
+                                           should_cancel=self._cancelled)
             if self._cancelled():
                 adapter.log("warn", "cancelled before applying; nothing was changed")
                 return
@@ -472,12 +475,14 @@ class BuildInfoTask(_Task):
 
 
 def _stored_pclntab(bv) -> Optional[PclnTab]:
-    """Re-read the pclntab where an earlier recovery found it (the ``go_recover`` view metadata)."""
-    try:
-        stored = bv.query_metadata(adapter.METADATA_KEY)
-    except Exception:  # no recovery has run on this view (or the database is older)
-        return None
-    if not isinstance(stored, dict) or not isinstance(stored.get("pclntab"), int):
+    """Re-read the pclntab where an earlier recovery found it (the stored summary, see :func:`adapter.stored_summary`).
+
+    Summaries of a newer layout (``format`` above ``SUMMARY_FORMAT``) or with an unusable ``format`` are
+    ignored; summaries without one were written before it existed, and those of earlier releases' metadata key,
+    are still read.
+    """
+    stored = adapter.stored_summary(bv)
+    if stored is None or not isinstance(stored.get("pclntab"), int) or isinstance(stored.get("pclntab"), bool):
         return None
     addr = stored["pclntab"]
     segment = next((s for s in (getattr(bv, "segments", None) or []) if s.start <= addr < s.end), None)
@@ -499,7 +504,7 @@ def _stored_pclntab(bv) -> Optional[PclnTab]:
                              text_start=text if isinstance(text, int) else None, text_addr=mapper,
                              base=addr, gofunc=stored.get("gofunc") if isinstance(stored.get("gofunc"), int)
                              else None, mem=adapter.view_reader(bv))
-    except ParseError as exc:
+    except (ParseError, ValueError) as exc:  # ValueError: a pclntab version this release does not know
         adapter.log("debug", f"the stored pclntab address {addr:#x} is stale: {exc}")
         return None
 
@@ -544,7 +549,7 @@ class AnnotateTask(_Task):
         if tab is not None:
             return tab
         self._progress("Searching for the pclntab")
-        image = adapter.image_from_view(self.bv)
+        image = adapter.image_from_view(self.bv, cancelled=self._cancelled)
         tab, md, warnings = load_pclntab(image, adapter.section_hints(self.bv), symbols=adapter.view_symbols(self.bv),
                                          entry_point=adapter.view_entry_point(self.bv))
         for warning in warnings:
@@ -573,9 +578,10 @@ class AnnotateTask(_Task):
         entries = tab.func_entries
         with adapter._undo_group(self.bv):
             for index, entry in enumerate(entries):
+                # one function can be expensive (a shared hostile pc-value table): poll for every function
+                if self._cancelled():
+                    raise AnalysisCancelled("annotation cancelled")
                 if index % 1024 == 0:
-                    if self._cancelled():
-                        raise AnalysisCancelled("annotation cancelled")
                     self._progress(f"Annotating source lines ({index}/{len(entries)})")
                 func = self.bv.get_function_at(entry.pc)
                 if func is None:
@@ -754,19 +760,18 @@ def show_build_info(bv) -> Optional[BuildInfoTask]:
     return _launch(bv, BuildInfoTask(bv))  # type: ignore[return-value]
 
 
-def annotate_function(bv, func) -> Optional[object]:
+def annotate_function(bv, func) -> Optional[AnnotateTask]:
     """Command: comment every source line change of the current function.
 
-    With the pclntab already parsed in this session this runs immediately;
-    otherwise the pclntab is read (where the stored metadata says it is, or by
-    a search of the view) in a background task first.
+    Always a background task: decoding the pc-value tables and setting up to
+    4096 comments can take a while, which must not block the UI thread.  With
+    the pclntab already parsed in this session the task does not read the
+    view; otherwise it reads the pclntab where the stored metadata says it is,
+    or searches the view for it.
     """
     if bv is None or func is None:
         raise ValueError("Annotate Source Lines needs a view and a function")
-    tab = _session_pclntab(bv)
-    if tab is not None:
-        return annotate_with(bv, func, tab)
-    return _launch(bv, AnnotateTask(bv, func))
+    return _launch(bv, AnnotateTask(bv, func))  # type: ignore[return-value]
 
 
 def _annotate_estimate(bv) -> Tuple[Optional[int], bool]:
@@ -780,11 +785,8 @@ def _annotate_estimate(bv) -> Tuple[Optional[int], bool]:
     tab = _session_pclntab(bv)
     if tab is not None:
         return len(tab.func_entries), True
-    try:
-        stored = bv.query_metadata(adapter.METADATA_KEY)
-    except Exception:  # not recovered yet
-        stored = None
-    if isinstance(stored, dict):
+    stored = adapter.stored_summary(bv)
+    if stored is not None:
         for key in ("pclntab_nfunc", "functions"):
             value = stored.get(key)
             if isinstance(value, int) and not isinstance(value, bool) and value > 0:
@@ -845,11 +847,8 @@ def _on_initial_analysis(bv) -> None:
     try:
         if not Options.from_settings(bv).auto_run:
             return
-        try:
-            bv.query_metadata(adapter.METADATA_KEY)
-            return  # recovered before (a saved database)
-        except Exception:  # no stored metadata: not recovered yet
-            pass
+        if adapter.was_recovered(bv):
+            return  # recovered before (a saved database, also one of an earlier release)
         _launch(bv, RecoverTask(bv, "all", quiet=True))
     except Exception as exc:  # an event callback must never raise into the core
         adapter.log("error", f"automatic run failed: {exc}")

@@ -71,7 +71,7 @@ def test_recover_all(view):
     assert task.completed and task.finished and task.summary.functions_renamed == 4
     assert view.get_symbol_at(0x4010A0).name == "main.main"
     assert {"main.Point", "main.Node", "go_moduledata", "itab:main.Stringer"} <= {str(k) for k in view.user_types}
-    assert view.query_metadata("go_recover")["functions"] == 4
+    assert view.query_metadata("go_recover.state")["functions"] == 4
     [(shown_view, title, md, text)] = bn.REPORTS
     assert shown_view is view and title == "Go Metadata Recovery: hello" and "| Functions renamed | 4 |" in md
     assert "| Functions | 4 |" in md and "| Data variables typed |" in md
@@ -149,7 +149,7 @@ def test_cancelling_while_applying_reverts_everything(view, monkeypatch):
     assert view.reverted == 1 and view.get_symbol_at(0x4010A0) is None and view.user_types == {}
     assert bn.REPORTS == [] and not task.completed
     with pytest.raises(KeyError):
-        view.query_metadata("go_recover")
+        view.query_metadata("go_recover.state")
     assert any("every change of this run was undone" in t for _l, t, _g in bn.LOG)
 
 
@@ -246,11 +246,14 @@ def test_annotate_function(view):
     task = plugin.annotate_function(view, func)  # no pclntab known yet: searched in a background task
     assert isinstance(task, plugin.AnnotateTask) and task.result.lines == 3
     assert func.get_comment_at(go.funcs[2].entry + 0x20) == "[go-recover] /tmp/hello.go:4"
-    # now known for the session: runs immediately
-    result = plugin.annotate_function(view, func)
-    assert isinstance(result, adapter.AnnotateResult) and result.lines == 3 and result.changed == 0
+    # now known for the session: still a background task (never on the UI thread), but the view is not read again
+    reads = len(view.reads)
+    again = plugin.annotate_function(view, func)
+    assert isinstance(again, plugin.AnnotateTask) and again.completed
+    assert again.result.lines == 3 and again.result.changed == 0 and len(view.reads) == reads
     inside = view.add_fake_function(go.funcs[2].entry + 0x10)
-    assert plugin.annotate_function(view, inside) is None
+    task = plugin.annotate_function(view, inside)
+    assert task.result is None and not task.completed
     assert any("is not the entry of a Go function" in t for _l, t, _g in bn.LOG)
 
 
@@ -260,8 +263,8 @@ def test_annotate_function_feedback_in_the_ui(view, monkeypatch):
     bn.STATE["ui"] = True
     func = view.get_function_at(go.funcs[2].entry)
     monkeypatch.setattr(adapter, "MAX_LINE_COMMENTS", 1)
-    result = plugin.annotate_function(view, func)
-    assert result.capped and result.lines == 1
+    task = plugin.annotate_function(view, func)
+    assert isinstance(task, plugin.AnnotateTask) and task.result.capped and task.result.lines == 1
     assert _messages()[-1] == "main.main: only the first 1 source line changes were annotated (the function has more)."
     inside = view.add_fake_function(go.funcs[2].entry + 0x10)
     plugin.annotate_function(view, inside)
@@ -281,19 +284,51 @@ def test_annotate_uses_the_stored_metadata_of_an_earlier_session():
     assert isinstance(task, plugin.AnnotateTask) and task.result.lines == 3
     assert len(second.reads) - reads <= 3  # the pclntab segment and the inline data, not every segment
     assert plugin._quick_pclntab(second) is plugin._session_pclntab(second)  # kept for the session now
-    result = plugin.annotate_function(second, func)
-    assert isinstance(result, adapter.AnnotateResult) and result.lines == 3
+    reads = len(second.reads)
+    again = plugin.annotate_function(second, func)
+    assert isinstance(again, plugin.AnnotateTask) and isinstance(again.result, adapter.AnnotateResult)
+    assert again.result.lines == 3 and len(second.reads) == reads  # the session's table: no read of the view
+
+
+def test_annotation_ignores_stored_metadata_it_cannot_use():
+    go = synthetic_go("elf", "1.20")
+    first = view_from_synthetic(go)
+    plugin.recover_all(first)
+    stored = dict(first._metadata["go_recover.state"])
+    assert stored["format"] == 1
+    for key in ("go_recover.state", "go_recover"):  # the current key and the key of earlier releases
+        for change in ({"pclntab_version": "9.99"}, {"format": 99}, {"format": "1"}, {"format": True},
+                       {"pclntab": True}):
+            second = view_from_synthetic(go)
+            second._metadata = {key: dict(stored, **change)}
+            assert plugin._stored_pclntab(second) is None, (key, change)
+            task = plugin.annotate_function(second, second.add_fake_function(go.funcs[1].entry))
+            assert task.completed and task.result.lines == 3  # found by searching the view instead
+    legacy = view_from_synthetic(go)
+    legacy._metadata = {"go_recover": {k: v for k, v in stored.items() if k != "format"}}
+    assert plugin._stored_pclntab(legacy) is not None  # written by an earlier release, before "format" existed
+
+
+@pytest.mark.parametrize("filename, expected", [
+    ("C:\\samples\\x.exe", "x.exe"), ("/tmp/a/b.bin", "b.bin"), ("C:/mixed\\dir/y", "y"), ("plain", "plain"),
+    ("", "view"), ("C:\\dir\\", "view"),
+])
+def test_file_names_are_split_at_either_separator_on_every_os(filename, expected):
+    bv = bn.BinaryView(b"", filename=filename)
+    assert plugin._file_name(bv) == expected
+    assert plugin._view_title(bv) == f"Go Metadata Recovery: {expected}"
 
 
 def test_stale_stored_metadata_is_ignored():
     go = synthetic_go("elf", "1.20")
     bv = view_from_synthetic(go)
-    bv._metadata["go_recover"] = {"pclntab": go.types_base}
-    assert plugin._stored_pclntab(bv) is None
-    bv._metadata["go_recover"] = {"pclntab": 0x10}
-    assert plugin._stored_pclntab(bv) is None
-    bv._metadata["go_recover"] = "garbage"
-    assert plugin._stored_pclntab(bv) is None
+    for key in ("go_recover.state", "go_recover"):
+        bv._metadata = {key: {"pclntab": go.types_base}}
+        assert plugin._stored_pclntab(bv) is None
+        bv._metadata = {key: {"pclntab": 0x10}}
+        assert plugin._stored_pclntab(bv) is None
+        bv._metadata = {key: "garbage"}
+        assert plugin._stored_pclntab(bv) is None
 
 
 def test_annotate_all_functions(view):
@@ -634,7 +669,7 @@ def test_annotate_all_estimate_sources():
     second = view_from_synthetic(go)
     second._metadata = dict(first._metadata)
     assert plugin._annotate_estimate(second) == (4, True)
-    second._metadata["go_recover"] = {"functions": True, "pclntab_nfunc": 0}  # unusable values are skipped
+    second._metadata["go_recover.state"] = {"functions": True, "pclntab_nfunc": 0}  # unusable values are skipped
     assert plugin._annotate_estimate(second) == (0, False)
     plugin.recover_functions(first)
     assert plugin._annotate_estimate(first) == (4, True)  # from the session's pclntab
@@ -709,3 +744,64 @@ def test_missing_pclntab_goes_to_the_log_when_the_report_is_shown():
     plugin.recover_types(bv)
     assert bn.MESSAGES == [] and len(bn.REPORTS) == 1
     assert any("no Go pclntab was found, so no types" in t for lvl, t, _g in bn.LOG if lvl == "warn")
+
+
+# --------------------------------------------------------------------------- stored summary: key migration
+
+
+def test_summary_of_an_earlier_release_is_read_and_moved_to_the_current_key():
+    go = synthetic_go("elf", "1.20")
+    first = view_from_synthetic(go)
+    plugin.recover_all(first)
+    current = dict(first._metadata["go_recover.state"])
+    assert "go_recover" not in first._metadata
+    # a database saved by an earlier release: the summary sits under the old key only
+    old = view_from_synthetic(go)
+    old._metadata = {"go_recover": {k: v for k, v in current.items() if k != "format"}}
+    assert adapter.was_recovered(old)
+    assert adapter.stored_summary(old)["functions"] == 4
+    assert plugin._stored_pclntab(old) is not None  # Annotate Source Lines works without a new search
+    assert plugin._annotate_estimate(old) == (4, True)
+    # the automatic run treats it as recovered before
+    _register_settings(autoRun=True)
+    plugin._on_initial_analysis(old)
+    assert old.mutations == [] and "go_recover.state" not in old._metadata
+    # the next recovery writes the current key and drops the old entry: one summary, nothing lost
+    plugin.recover_all(old)
+    assert set(old._metadata) == {"go_recover.state"}
+    assert old._metadata["go_recover.state"]["functions"] == 4 and old._metadata["go_recover.state"]["format"] == 1
+
+
+def test_stored_summary_prefers_the_current_key_and_tolerates_bad_entries():
+    bv = bn.BinaryView(b"")
+    assert adapter.stored_summary(bv) is None and not adapter.was_recovered(bv)
+    bv._metadata = {"go_recover.state": {"format": 1, "functions": 7}, "go_recover": {"functions": 3}}
+    assert adapter.stored_summary(bv)["functions"] == 7
+    bv._metadata = {"go_recover.state": ["corrupt"], "go_recover": {"functions": 3}}
+    assert adapter.stored_summary(bv)["functions"] == 3  # an unreadable current entry falls back to the old one
+    bv._metadata = {"go_recover.state": {"format": 2, "functions": 7}, "go_recover": {"functions": 3}}
+    assert adapter.stored_summary(bv) is None and adapter.was_recovered(bv)  # a newer release's entry wins
+    bv._metadata = {"go_recover": "corrupt"}
+    assert adapter.stored_summary(bv) is None and adapter.was_recovered(bv)
+    assert adapter.stored_summary(_NoFunctionList()) is None and not adapter.was_recovered(_NoFunctionList())
+
+
+def test_store_summary_keeps_the_old_entry_when_storing_fails(monkeypatch):
+    bv = bn.BinaryView(b"")
+    bv._metadata = {"go_recover": {"functions": 3}}
+
+    def refuse(key, md, flags=None, isAuto=None):
+        raise ValueError("read-only database")
+
+    monkeypatch.setattr(bv, "store_metadata", refuse)
+    assert adapter.store_summary(bv, {"format": 1, "functions": 5}) is False
+    assert bv._metadata == {"go_recover": {"functions": 3}}
+    monkeypatch.undo()
+
+    def stuck(key):
+        raise RuntimeError("cannot remove")
+
+    monkeypatch.setattr(bv, "remove_metadata", stuck)
+    assert adapter.store_summary(bv, {"format": 1, "functions": 5}) is True
+    assert bv._metadata["go_recover.state"]["functions"] == 5 and adapter.stored_summary(bv)["functions"] == 5
+    assert any("could not remove the old metadata entry" in t for _l, t, _g in bn.LOG)

@@ -106,29 +106,64 @@ class Container:
         return next((s for s in self.sections if s.name == name), None)
 
     def memory_image(self, data: Buffer) -> MemoryImage:
-        """Map the file-backed bytes of every section (of the segments if there are no sections), fixed up."""
+        """Map the file-backed bytes of every section (of the segments if there are no sections), fixed up.
+
+        Items are taken in address order, longer first, as :class:`MemoryImage`
+        does: bytes an earlier item already maps are neither copied nor
+        patched, so sections that all cover the same file bytes cost one copy.
+        A pointer fixup that straddles such a cut still patches the bytes that
+        are kept, which gives the same image as mapping every item whole.
+        The copied bytes are capped at twice the file size (plus 1 MiB);
+        sections of a well-formed file map disjoint file ranges and stay far
+        below that.
+        """
         regions: List[Region] = []
         items: Sequence[object] = self.sections if any(s.file_size for s in self.sections) else self.segments
         fixups = sorted(self.fixups)
         order = "big" if self.big_endian else "little"
+        p = self.ptrsize
+        mask = (1 << (8 * p)) - 1
+        size = len(data)
+        spans = []
         for item in items:
             addr = getattr(item, "addr")
             offset = getattr(item, "offset") + self.slice_offset
             length = getattr(item, "file_size")
-            if length <= 0 or offset < 0 or offset >= len(data):
+            if length <= 0 or offset < 0 or offset >= size or addr < 0:
                 continue
-            chunk = bytes(data[offset:min(len(data), offset + length)])
-            first = bisect.bisect_left(fixups, (addr, -1))
-            if first < len(fixups) and fixups[first][0] < addr + len(chunk):
+            spans.append((addr, min(size, offset + length) - offset, offset, item))
+        spans.sort(key=lambda span: (span[0], -span[1]))  # stable, like MemoryImage's ordering
+        covered_end = -1
+        copied = 0
+        budget = 2 * size + (1 << 20)
+        for addr, length, offset, item in spans:
+            end = addr + length
+            if end <= covered_end:
+                continue  # fully mapped by an earlier item
+            cut = max(0, covered_end - addr)
+            start = addr + cut
+            if copied + length - cut > budget:
+                break  # sections that map the same file bytes again and again
+            chunk = bytes(data[offset + cut:offset + length])
+            copied += len(chunk)
+            covered_end = end
+            # fixups of the original item (at or after its start) that touch the kept bytes, in sorted order
+            k = bisect.bisect_left(fixups, (max(addr, start - p + 1), -1))
+            if k < len(fixups) and fixups[k][0] < end:
                 patched = bytearray(chunk)
-                for where, value in fixups[first:]:
-                    pos = where - addr
-                    if pos + self.ptrsize > len(patched):
+                while k < len(fixups):
+                    where, value = fixups[k]
+                    k += 1
+                    if where + p > end:
                         break
-                    patched[pos:pos + self.ptrsize] = (value & ((1 << (8 * self.ptrsize)) - 1)).to_bytes(
-                        self.ptrsize, order)
+                    raw = (value & mask).to_bytes(p, order)
+                    pos = where - start
+                    if pos < 0:  # straddles the cut: only its tail is kept
+                        patched[0:p + pos] = raw[-pos:]
+                    else:
+                        patched[pos:pos + p] = raw
                 chunk = bytes(patched)
-            regions.append(Region(addr, chunk, getattr(item, "name"), getattr(item, "readable"),
+            regions.append(Region(start, chunk, getattr(item, "name"), getattr(item, "readable"),
                                   getattr(item, "writable"), getattr(item, "executable")))
         return MemoryImage(regions, ptrsize=self.ptrsize, big_endian=self.big_endian)
 
@@ -219,7 +254,7 @@ def _elf_fixups(r: ByteReader, machine: int, is64: bool, tables: Sequence[Tuple[
     entry = 24 if is64 else 12
     fixups: List[Tuple[int, int]] = []
     for offset, size in tables:
-        count = size // entry
+        count = min(size, max(0, len(r) - offset)) // entry  # only entries whose bytes exist count
         if len(fixups) + count > MAX_FIXUPS:
             raise LimitError(f"ELF has more than {MAX_FIXUPS} relocations", offset)
         for i in range(count):
@@ -357,7 +392,8 @@ def _parse_pe(data: Buffer) -> Container:
         vsize, va, raw_size, raw_ptr = r.u32(pos + 8), r.u32(pos + 12), r.u32(pos + 16), r.u32(pos + 20)
         chars = r.u32(pos + 36)
         name = raw_name.decode("utf-8", "replace")
-        if name.startswith("/") and name[1:].isdigit() and strtab:
+        # str.isdigit also accepts digits int() rejects (superscripts such as U+00B2): only ASCII offsets count
+        if name.startswith("/") and name[1:].isascii() and name[1:].isdigit() and strtab:
             try:
                 name = r.cstring(strtab + int(name[1:]), 256).decode("utf-8", "replace")
             except ParseError:
@@ -416,6 +452,8 @@ def _parse_macho(data: Buffer, start: int) -> Container:
             chained = (r.u32(pos + 8), r.u32(pos + 12))
         if cmd in (_LC_SEGMENT, _LC_SEGMENT_64):
             seg64 = cmd == _LC_SEGMENT_64
+            if size < (72 if seg64 else 56):
+                raise ParseError("Mach-O segment command is too short", pos)
             segname = _fixed(r.bytes_at(pos + 8, 16))
             if seg64:
                 vmaddr, vmsize, fileoff, filesize = r.u64(pos + 24), r.u64(pos + 32), r.u64(pos + 40), r.u64(pos + 48)
@@ -474,33 +512,46 @@ def _chained_fixups(r: ByteReader, start: int, where: Tuple[int, int], segments:
     seg_count = r.u32(starts)
     if seg_count > MAX_SEGMENTS:
         raise LimitError(f"chained fixups name {seg_count} segments", starts)
+    # A crafted file can point every segment at one seg_info, or every page (page_size 0) at one chain: each
+    # seg_info and each chain of a segment is walked once, and every chain step (rebase or bind) counts against
+    # MAX_FIXUPS.  (Segments are visited once each, so a set of chain starts per segment is enough.)
+    infos_seen = set()
+    steps = 0
     for index in range(min(seg_count, len(segments))):
         info = r.u32(starts + 4 + 4 * index)
         if not info:
             continue
         seg_at = starts + info
+        if seg_at in infos_seen:
+            continue
+        infos_seen.add(seg_at)
         page_size, fmt = r.u16(seg_at + 4), r.u16(seg_at + 6)
         page_count = r.u16(seg_at + 20)
         if fmt not in (_CHAINED_PTR_64, _CHAINED_PTR_64_OFFSET):
             notes.append(f"chained fixup pointer format {fmt} of segment {segments[index].name} is not supported")
             continue
         segment = segments[index]
+        chains_seen = set()
         for page in range(page_count):
             first = r.u16(seg_at + 22 + 2 * page)
             if first == _CHAINED_START_NONE or first & _CHAINED_START_MULTI:
                 continue
             offset = page * page_size + first
+            if offset in chains_seen:
+                continue
+            chains_seen.add(offset)
             for _step in range(page_size // 4 + 1):
                 file_pos = start + segment.offset + offset
                 if offset + 8 > segment.file_size or not r.in_bounds(file_pos, 8):
                     break
+                steps += 1
+                if steps > MAX_FIXUPS:
+                    raise LimitError(f"more than {MAX_FIXUPS} chained fixup steps", file_pos)
                 raw = r.u64(file_pos)
                 if not raw >> 63:  # a rebase
                     target, high8 = raw & 0xFFFFFFFFF, (raw >> 36) & 0xFF
                     value = (image_base + target) if fmt == _CHAINED_PTR_64_OFFSET else target
                     fixups.append((segment.addr + offset, value | (high8 << 56)))
-                    if len(fixups) > MAX_FIXUPS:
-                        raise LimitError(f"more than {MAX_FIXUPS} chained fixups", file_pos)
                 step = (raw >> 51) & 0xFFF
                 if not step:
                     break

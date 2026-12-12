@@ -1,60 +1,59 @@
-"""pclntab parsing: Go's own Go 1.15 test vector plus fixture tables of every layout."""
+"""pclntab parsing: a synthetic Go 1.2-layout "hello" table plus fixture tables of every layout."""
 
-import gzip
+import dataclasses
 import struct
-from pathlib import Path
+import time
+import tracemalloc
 
 import pytest
 
-from go_recover.core.errors import LimitError, ParseError
+from go_recover.core.errors import AnalysisCancelled, LimitError, ParseError
 from go_recover.core.pclntab import (FuncEntry, FuncSpec, PclnVersion, SourceRange, build_pclntab,
                                      iter_pclntab_candidates, locate_pclntab, parse_pclntab, parse_pclntab_header)
-from gofixtures import FFunc, pclntab_fixture, sample_funcs
+from gofixtures import HELLO_FUNCS, HELLO_MAIN, HELLO_TEXT, FFunc, hello_go12_table, pclntab_fixture, sample_funcs
 
-DATA = Path(__file__).resolve().parent / "data"
 VERSIONS = ["1.2", "1.16", "1.18", "1.20"]
 TEXT = 0x401000
 
 
 @pytest.fixture(scope="module")
-def pcln115():
-    return gzip.decompress((DATA / "pcln115.gz").read_bytes())
+def hello12():
+    return hello_go12_table()
 
 
-# --------------------------------------------------------------------------- Go's debug/gosym test vector
+# --------------------------------------------------------------------------- a full-size Go 1.2-layout table
 
 
-def test_go115_vector_matches_debug_gosym(pcln115):
-    """Test115PclnParsing: ver12, LineToPC("/tmp/hello.go", 3) == 0x105c280 in main.main."""
-    tab = parse_pclntab(pcln115, 0)
+def test_go12_hello_table(hello12):
+    """A 1025-function Go 1.2-1.15 table: the layout, the function list and a line lookup."""
+    tab = parse_pclntab(hello12, 0)
     assert tab.version is PclnVersion.V12 and tab.ptrsize == 8 and tab.quantum == 1
     assert tab.invalid_entries == 0 and tab.holes == 0
-    assert len(tab) == tab.header.nfunc == 1025
+    assert len(tab) == tab.header.nfunc == HELLO_FUNCS
     pc = tab.find_line("/tmp/hello.go", 3)
-    assert pc == 0x105C280
+    assert pc == HELLO_MAIN
     assert tab.find(pc).name == "main.main"
-    assert tab.func_entries[0].name == "go.buildid" and tab.func_entries[0].pc == 0x1001000
+    assert tab.func_entries[0].name == "go.buildid" and tab.func_entries[0].pc == HELLO_TEXT
     assert "/tmp/hello.go" in tab.files() and len(tab.files()) == tab.header.nfiles
 
 
-def test_go115_vector_source_lines(pcln115):
-    tab = parse_pclntab(pcln115, 0)
+def test_go12_hello_source_lines(hello12):
+    tab = parse_pclntab(hello12, 0)
     main = next(e for e in tab if e.name == "main.main")
     assert tab.entry_position(main) == ("/tmp/hello.go", 3)
     ranges = tab.source_ranges(main)
     assert ranges[0].start == main.pc and ranges[-1].end == main.end
     assert all(r.file == "/tmp/hello.go" for r in ranges)
-    assert {r.line for r in ranges} <= {3, 4, 5}
+    assert [r.line for r in ranges] == [3, 4, 5, 3]
     assert all(a.end == b.start for a, b in zip(ranges, ranges[1:]))
     assert tab.find_line("/tmp/hello.go", 999) is None and tab.find_line("/nope.go", 3) is None
 
 
-def test_go115_vector_is_located_inside_other_data(pcln115):
-    blob = b"\xfb\xff\xff\xff\x00\x00\x01\x08garbage!" + bytes(1000) + pcln115
-    pad = -len(b"\xfb\xff\xff\xff\x00\x00\x01\x08garbage!" + bytes(1000)) % 8
-    blob = b"\xfb\xff\xff\xff\x00\x00\x01\x08garbage!" + bytes(1000 + pad) + pcln115
+def test_go12_hello_table_is_located_inside_other_data(hello12):
+    prefix = b"\xfb\xff\xff\xff\x00\x00\x01\x08garbage!" + bytes(1000)
+    blob = prefix + bytes(-len(prefix) % 8) + hello12
     found = locate_pclntab(blob)
-    assert found is not None and parse_pclntab(blob, found).find_line("/tmp/hello.go", 3) == 0x105C280
+    assert found == len(blob) - len(hello12) and parse_pclntab(blob, found).find_line("/tmp/hello.go", 3) == HELLO_MAIN
 
 
 # --------------------------------------------------------------------------- fixtures of every layout
@@ -390,3 +389,128 @@ def test_text_addr_maps_offsets_of_every_entry():
     assert tab.end_pc == 0x900000 + 0x100
     absolute = parse_pclntab(pclntab_fixture("1.16", funcs), text_addr=lambda off: 0)
     assert [e.pc for e in absolute] == [f.entry for f in funcs]  # 1.16 pcs are absolute: no mapping
+
+
+# --------------------------------------------------------------------------- hostile pc-value tables
+
+
+HOSTILE_FUNCS = 4096
+
+
+def _shared_hostile_table():
+    """A Go 1.2-layout table whose functions (size 0x40) all point their inline index table at one 2 MiB table.
+
+    The shared table starts with value 0 (the entry is inlined code), then repeats zero pairs that never move the
+    pc: without a bound per function size it decodes a million pairs for every function before giving up.
+    """
+    funcs = [FFunc(f"main.f{i}", TEXT + 0x40 * i, 0x40, [(0x40, "/src/a.go", i + 1)], pcdata=[[], [], [(0x40, -1)]])
+             for i in range(HOSTILE_FUNCS)]
+    blob = bytearray(pclntab_fixture("1.2", funcs, funcid_era=True))
+    hostile_at = len(blob)
+    blob += b"\x02\x00" + bytes(2 << 20)
+    tab = parse_pclntab(bytes(blob))
+    fixed = 8 + 32  # the fixed part of a 64-bit Go 1.2 _func
+    for entry in tab:
+        struct.pack_into("<I", blob, entry.func_pos + fixed + 4 * 2, hostile_at)  # PCDATA_InlTreeIndex
+    return parse_pclntab(bytes(blob)), funcs, hostile_at
+
+
+def test_shared_hostile_pcvalue_tables_are_bounded_by_the_function_size(monkeypatch):
+    from go_recover.core import pclntab as module
+
+    tab, funcs, hostile_at = _shared_hostile_table()
+    calls = []
+    original = module.decode_pcvalue
+
+    def counting(data, offset, **kwargs):
+        if offset == hostile_at:
+            calls.append(kwargs["max_entries"])
+        return original(data, offset, **kwargs)
+
+    monkeypatch.setattr(module, "decode_pcvalue", counting)
+    started = time.monotonic()
+    positions = [tab.entry_position(entry) for entry in tab]
+    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    # the inline tree is unreadable, so the position comes from the function's own pcfile/pcln tables
+    assert positions == [("/src/a.go", i + 1) for i in range(HOSTILE_FUNCS)]
+    assert calls == [0x40 + 2]  # decoded once for all functions of this size, then the outcome is reused
+    with pytest.raises(LimitError):
+        tab.pcdata_table(tab.func_entries[7], 2)
+    assert calls == [0x40 + 2]
+
+
+def test_pcvalue_tables_longer_than_the_function_are_rejected():
+    funcs = [FFunc("main.f", TEXT, 0x40, [(0x10, "a.go", 1), (0x20, "a.go", 2), (0x30, "a.go", 3), (0x40, "a.go", 4)])]
+    tab = parse_pclntab(pclntab_fixture("1.20", funcs, text_start=TEXT))
+    entry = tab.func_entries[0]
+    assert len(tab.line_table(entry)) == 4  # one pair per run: far below one pair per instruction
+    fits = dataclasses.replace(entry, end=entry.pc + 2)  # two instructions plus a slack of two pairs
+    assert tab.line_table(fits) == tab.line_table(entry)
+    with pytest.raises(LimitError):
+        tab.line_table(dataclasses.replace(entry, end=entry.pc + 1))  # 4 pairs cannot describe 1 byte
+    unknown = dataclasses.replace(entry, end=entry.pc)  # an unknown size keeps the global cap
+    assert tab.line_table(unknown) == tab.line_table(entry)
+
+
+def test_cancellation_is_polled_for_every_function():
+    from go_recover.core.recover import analyze_image
+    from go_recover.core.image import MemoryImage, Region
+    from gofixtures import synthetic_go
+
+    go = synthetic_go("elf", "1.20")
+    image = MemoryImage([Region(s.addr, s.data, writable="w" in s.flags, executable="x" in s.flags)
+                         for s in go.sections])
+    seen = []
+
+    def progress(text):
+        seen.append(text)
+
+    def should_cancel():  # true once the function names are being decoded
+        return "Decoding function names" in seen
+
+    with pytest.raises(AnalysisCancelled) as info:
+        analyze_image(image, progress=progress, should_cancel=should_cancel)
+    assert any(entry.name == "_functions" for entry in info.traceback)
+    tab = parse_pclntab(pclntab_fixture("1.20", sample_funcs(TEXT), text_start=TEXT))
+    with pytest.raises(AnalysisCancelled):
+        tab.find_line("/tmp/hello.go", 4, should_cancel=lambda: True)
+    assert tab.find_line("/tmp/hello.go", 4, should_cancel=lambda: False) == sample_funcs(TEXT)[2].entry + 0x20
+
+
+@pytest.mark.parametrize("chunk", [1, 2, 3, 4, 7])
+def test_functab_chunks_give_the_same_table(monkeypatch, chunk):
+    from go_recover.core import pclntab as module
+
+    funcs = [FFunc(f"pkg.f{i}", TEXT + 0x10 * i, 0x10, [(0x10, "x.go", i + 1)]) for i in range(11)]
+    holes = bytearray(pclntab_fixture("1.2", funcs))
+    struct.pack_into("<Q", holes, 16 + 3 * 8, (1 << 64) - 1)  # a hole
+    blobs = [pclntab_fixture(v, funcs, ptrsize=p, big_endian=b, text_start=TEXT)
+             for v in VERSIONS for p, b in ((8, False), (4, True))] + [bytes(holes)]
+    expected = [parse_pclntab(blob) for blob in blobs]
+    monkeypatch.setattr(module, "_FUNCTAB_CHUNK", chunk)
+    for blob, want in zip(blobs, expected):
+        got = parse_pclntab(blob)
+        assert (got.func_entries, got.end_pc, got.invalid_entries, got.holes) == \
+            (want.func_entries, want.end_pc, want.invalid_entries, want.holes)
+
+
+def test_files_walks_the_names_without_splitting_the_whole_region():
+    for version in ("1.16", "1.18", "1.20"):
+        for ptrsize, big in ((8, False), (4, True)):
+            blob = pclntab_fixture(version, sample_funcs(TEXT), ptrsize=ptrsize, big_endian=big, text_start=TEXT)
+            tab = parse_pclntab(blob)
+            h = tab.header
+            region = blob[h.offset + h.filetab_offset:h.offset + h.pctab_offset]
+            reference = [p.decode("utf-8", "replace") for p in region.split(b"\0")][:h.nfiles]
+            assert tab.files() == reference
+    tab = parse_pclntab(pclntab_fixture("1.20", sample_funcs(TEXT), text_start=TEXT))
+    zeros = 64 << 20
+    header = dataclasses.replace(tab.header, offset=0, filetab_offset=16, pctab_offset=16 + zeros, nfiles=3)
+    huge = dataclasses.replace(tab, header=header, data=bytes(16 + zeros), _cache={})
+    tracemalloc.start()
+    try:
+        names = huge.files()
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert names == ["", "", ""] and peak < 1 << 20

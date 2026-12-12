@@ -1,4 +1,4 @@
-"""pc-value tables: hand-computed vectors, Go's step semantics and encoder round trips."""
+"""pc-value tables: hand-computed vectors, the end-of-table rule and encoder round trips."""
 
 import random
 
@@ -29,7 +29,7 @@ def test_negative_deltas_and_quantum():
 
 
 def test_first_pair_may_repeat_minus_one():
-    # Go accepts a zero value delta while the pc is still at the entry (step's first=pc==entry).
+    # a zero value delta does not end the table while the pc is still at the function entry
     data = bytes([0x00, 0x00, 0x00, 0x05, 0x00])
     assert decode_pcvalue(data, 0, start_pc=0x100) == [(0x100, -1), (0x105, -1)]
     assert encode_pcvalue([(0x100, -1), (0x105, -1)], start_pc=0x100) == data

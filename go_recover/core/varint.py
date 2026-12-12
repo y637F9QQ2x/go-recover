@@ -1,12 +1,12 @@
 """Go variable-length integers.
 
-* :func:`read_uvarint` / :func:`encode_uvarint` follow ``encoding/binary``'s
-  ``Uvarint`` / ``PutUvarint`` (little-endian base 128, at most 10 bytes,
-  values below 2**64).
+* :func:`read_uvarint` / :func:`encode_uvarint`: the unsigned format that
+  Go's ``encoding/binary`` documents (little-endian base 128, at most 10
+  bytes, values below 2**64).
 * :func:`read_varint` / :func:`encode_varint` add the zig-zag mapping used for
-  signed values (``binary.Varint``): ``0, -1, 1, -2, ...`` become ``0, 1, 2, 3, ...``.
-* :func:`read_uvarint32` is the 32-bit reader the runtime uses for pc-value
-  tables (``runtime.readvarint``): at most 5 bytes, values below 2**32.
+  signed values: ``0, -1, 1, -2, ...`` become ``0, 1, 2, 3, ...``.
+* :func:`read_uvarint32` is the 32-bit form of the pc-value tables: at most
+  5 bytes, values below 2**32.
 
 All readers return ``(value, next_offset)`` and raise
 :class:`~.errors.ParseError` on truncated or overflowing input.
@@ -64,7 +64,7 @@ def read_uvarint(data: Buffer, offset: int = 0, *, limit: Optional[int] = None) 
 
 
 def read_varint(data: Buffer, offset: int = 0, *, limit: Optional[int] = None) -> Tuple[int, int]:
-    """Decode a zig-zag encoded signed varint (``binary.Varint``)."""
+    """Decode a zig-zag encoded signed varint."""
     raw, nxt = read_uvarint(data, offset, limit=limit)
     return zigzag_decode(raw), nxt
 
@@ -89,7 +89,7 @@ def read_uvarint32(data: Buffer, offset: int = 0, *, limit: Optional[int] = None
 
 
 def encode_uvarint(value: int) -> bytes:
-    """Minimal encoding of ``0 <= value < 2**64`` (``binary.PutUvarint``)."""
+    """Minimal encoding of ``0 <= value < 2**64``."""
     if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= _U64_MAX:
         raise ValueError(f"uvarint value out of range: {value!r}")
     out = bytearray()
@@ -101,7 +101,7 @@ def encode_uvarint(value: int) -> bytes:
 
 
 def encode_varint(value: int) -> bytes:
-    """Zig-zag encoding of ``-2**63 <= value < 2**63`` (``binary.PutVarint``)."""
+    """Zig-zag encoding of ``-2**63 <= value < 2**63``."""
     return encode_uvarint(zigzag_encode(value))
 
 

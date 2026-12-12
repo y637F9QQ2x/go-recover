@@ -1,4 +1,4 @@
-"""Symbol-name helpers: debug/gosym's symtab_test.go vectors and sanitizing."""
+"""Symbol-name helpers (vectors written for this project) and sanitizing."""
 
 import pytest
 
@@ -7,49 +7,58 @@ from go_recover.core.names import (base_name, c_identifier, is_default_function_
 
 
 @pytest.mark.parametrize("name, package, receiver, base", [
-    # TestStandardLibPackage / TestStandardLibPathPackage / TestRemotePackage
-    ("io.(*LimitedReader).Read", "io", "(*LimitedReader)", "Read"),
-    ("io.NewSectionReader", "io", "", "NewSectionReader"),
-    ("debug/gosym.(*LineTable).PCToLine", "debug/gosym", "(*LineTable)", "PCToLine"),
-    ("debug/gosym.NewTable", "debug/gosym", "", "NewTable"),
-    ("github.com/docker/doc.ker/pkg/mflag.(*FlagSet).PrintDefaults", "github.com/docker/doc.ker/pkg/mflag",
-     "(*FlagSet)", "PrintDefaults"),
-    ("github.com/docker/doc.ker/pkg/mflag.PrintDefaults", "github.com/docker/doc.ker/pkg/mflag", "",
-     "PrintDefaults"),
-    # TestGenericNames
-    ("main.set[int]", "main", "", "set[int]"),
-    ("main.(*value[int]).get", "main", "(*value[int])", "get"),
-    ("a/b.absDifference[c/d.orderedAbs[float64]]", "a/b", "", "absDifference[c/d.orderedAbs[float64]]"),
-    ("main.testfunction[.shape.int]", "main", "", "testfunction[.shape.int]"),
+    # standard library: plain functions and methods, with and without a path
+    ("bufio.(*Writer).Flush", "bufio", "(*Writer)", "Flush"),
+    ("strconv.Itoa", "strconv", "", "Itoa"),
+    ("encoding/json.(*Decoder).Decode", "encoding/json", "(*Decoder)", "Decode"),
+    ("net/http.ListenAndServe", "net/http", "", "ListenAndServe"),
+    ("time.Duration.String", "time", "Duration", "String"),
+    # module paths with dots in a path element
+    ("example.org/some.team/tool/cli.(*App).Run", "example.org/some.team/tool/cli", "(*App)", "Run"),
+    ("example.org/some.team/tool/cli.Main", "example.org/some.team/tool/cli", "", "Main"),
+    # closures
+    ("main.main.func1", "main", "main", "func1"),
+    # generic code: type arguments in brackets hold slashes and dots of their own
+    ("main.Map[string]", "main", "", "Map[string]"),
+    ("main.(*list[float64]).Push", "main", "(*list[float64])", "Push"),
+    ("main.box[int].Get", "main", "box[int]", "Get"),
+    ("x/y.keys[x/z.pair[uint8]]", "x/y", "", "keys[x/z.pair[uint8]]"),
+    ("x/y.(*set[x/z.pair[uint8],int]).Add", "x/y", "(*set[x/z.pair[uint8],int])", "Add"),
+    ("main.apply[go.shape.string]", "main", "", "apply[go.shape.string]"),
 ])
-def test_gosym_vectors(name, package, receiver, base):
+def test_symbol_parts(name, package, receiver, base):
     assert package_name(name) == package
     assert receiver_name(name) == receiver
     assert base_name(name) == base
 
 
 @pytest.mark.parametrize("name, modern, package", [
-    # TestIssue29551
-    ("type:.eq.[9]debug/elf.intName", True, ""),
-    ("type:.hash.debug/elf.ProgHeader", True, ""),
-    ("type:.eq.runtime._panic", True, ""),
-    ("type:.hash.struct { runtime.gList; runtime.n int32 }", True, ""),
-    ("go:(*struct { sync.Mutex; math/big.table [64]math/big", True, ""),
-    ("go.uber.org/zap/buffer.(*Buffer).AppendString", True, "go.uber.org/zap/buffer"),
-    ("type..eq.[9]debug/elf.intName", False, ""),
-    ("type..hash.debug/elf.ProgHeader", False, ""),
-    ("type..eq.runtime._panic", False, ""),
-    ("type..hash.struct { runtime.gList; runtime.n int32 }", False, ""),
-    ("go.(*struct { sync.Mutex; math/big.table [64]math/big", False, ""),
-    ("go.uber.org/zap/buffer.(*Buffer).AppendString", False, ""),  # "unfortunate", as the Go test says
+    # compiler-generated symbols belong to no package: "go:" / "type:" since Go 1.20, "go." / "type." before
+    ("type:.eq.main.pair", True, ""),
+    ("type:.hash.[4]net/netip.Addr", True, ""),
+    ("type:.eq.struct { a int; b/c.d string }", True, ""),
+    ("go:itab.*os.File,io.Writer", True, ""),
+    ("go:struct { sync.Mutex; a/b.c [8]a/b", True, ""),
+    ("go.example.org/m/pkg.(*T).Run", True, "go.example.org/m/pkg"),
+    ("type..eq.main.pair", False, ""),
+    ("type..hash.[4]net/netip.Addr", False, ""),
+    ("type..eq.struct { a int; b/c.d string }", False, ""),
+    ("go.itab.*os.File,io.Writer", False, ""),
+    ("go.(*struct { sync.Mutex; a/b.c [8]a/b", False, ""),
+    # before Go 1.20 a module path starting with "go." cannot be told apart from a generated symbol
+    ("go.example.org/m/pkg.(*T).Run", False, ""),
 ])
-def test_issue_29551(name, modern, package):
+def test_compiler_generated_symbols(name, modern, package):
     assert package_name(name, modern=modern) == package
 
 
 def test_edge_cases():
     assert package_name("nopackage") == "" and receiver_name("nodots") == "" and base_name("plain") == "plain"
     assert package_name("main.f[unclosed") == "main" and base_name("a.b[x") == "b[x"
+    assert receiver_name("main.f[unclosed.x]") == "" and base_name("main.f[unclosed.x") == "f[unclosed.x"
+    assert package_name("a/b") == "" and base_name("a.b/c") == "b/c"  # no dot after the last slash
+    assert package_name("[x.y]") == "" and receiver_name("[x.y]") == "" and base_name("[x.y]") == "[x.y]"
+    assert package_name("a].b[c].d") == "a]" and base_name("a].b[c].d") == "d"  # a stray "]" is ignored
 
 
 def test_sanitize_symbol():
@@ -70,6 +79,21 @@ def test_c_identifier():
     assert c_identifier("*[]map[string]int") == "map_string_int" and c_identifier("...") == "anon"
     assert c_identifier("a" * 500).startswith("a") and len(c_identifier("a" * 500)) == 200
     assert c_identifier("struct", prefix="go_") == "go_struct"
+
+
+def test_c_identifier_suffix_counters_give_the_same_names():
+    wanted = ["a.T", "a.T", "a_T_2", "a.T", "int", "int", "a.T", "b", "a T", "b"]
+    plain_used = set()
+    plain = [c_identifier(name, plain_used, prefix="go_") for name in wanted]
+    used, counters = set(), {}
+    counted = [c_identifier(name, used, prefix="go_", counters=counters) for name in wanted]
+    assert counted == plain == ["a_T", "a_T_2", "a_T_2_2", "a_T_3", "go_int", "go_int_2", "a_T_4", "b", "a_T_5",
+                                "b_2"]
+    assert used == plain_used and counters["a_T"] == 6 and counters["go_int"] == 3
+    many_used, many_counters = set(), {}
+    names = [c_identifier("x", many_used, counters=many_counters) for _ in range(20000)]
+    assert names[-1] == "x_20000" and len(set(names)) == 20000
+    assert c_identifier("x", None, counters={}) == "x"  # without a used set the counters are not consulted
 
 
 def test_default_names_and_type_symbols():

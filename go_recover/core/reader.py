@@ -9,16 +9,45 @@ corrupt input raises :class:`~.errors.ParseError` instead of ``IndexError`` or
 from __future__ import annotations
 
 import struct
-from typing import Dict, Tuple, Union
+from typing import Callable, Dict, Iterator, Optional, Tuple, Union
 
 from .errors import ParseError
 
-__all__ = ["Buffer", "ByteReader", "MAX_CSTRING"]
+__all__ = ["Buffer", "ByteReader", "FIND_WINDOW", "MAX_CSTRING", "find_all"]
 
 Buffer = Union[bytes, bytearray, memoryview]
 
 #: Default upper bound for NUL-terminated strings.
 MAX_CSTRING = 1 << 16
+#: Start positions one ``bytes.find`` call of :func:`find_all` covers.  A single search over a whole region
+#: holds the GIL for the whole call, so large buffers are searched in windows instead.
+FIND_WINDOW = 1 << 20
+
+
+def find_all(data: Buffer, needle: bytes, start: int = 0, end: Optional[int] = None, *, window: int = FIND_WINDOW,
+             check: Optional[Callable[[], None]] = None) -> Iterator[int]:
+    """Every position of ``needle`` in ``data[start:end]`` (overlapping matches included), in order.
+
+    The same positions as a loop of ``data.find(needle, pos + 1)``, but each
+    search covers at most ``window`` start positions (and sees the
+    ``len(needle) - 1`` bytes past them, so a match that starts in a window
+    is found whole).  ``check`` is called between windows without a match;
+    it may raise to stop the search (for example on cancellation).
+    """
+    if not needle or window < 1:
+        return
+    size = len(data) if end is None else min(end, len(data))
+    span = len(needle) - 1
+    pos = max(start, 0)
+    while pos + span < size:
+        hit = data.find(needle, pos, min(size, pos + window + span))  # type: ignore[union-attr]
+        if hit >= 0:
+            yield hit
+            pos = hit + 1
+            continue
+        pos += window
+        if check is not None and pos + span < size:
+            check()
 
 _FORMATS = {1: "B", 2: "H", 4: "I", 8: "Q"}
 _SIGNED = {1: "b", 2: "h", 4: "i", 8: "q"}

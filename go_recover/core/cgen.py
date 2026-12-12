@@ -27,10 +27,11 @@ import heapq
 import re
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Mapping, Optional, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
+from .errors import AnalysisCancelled
 from .names import C_KEYWORDS, c_identifier
-from .types import GoType, Kind
+from .types import GoField, GoType, Kind
 
 __all__ = ["CDefinitions", "CMember", "CStruct", "CTypedef", "HELPER_NAMES", "build_c_definitions",
            "helper_declarations", "itab_members"]
@@ -43,6 +44,11 @@ _SIGNED = {1: "int8_t", 2: "int16_t", 4: "int32_t", 8: "int64_t"}
 _UNSIGNED = {1: "uint8_t", 2: "uint16_t", 4: "uint32_t", 8: "uint64_t"}
 HELPER_NAMES = ("go_string", "go_slice", "go_itab", "go_iface", "go_eface", "go_complex64", "go_complex128")
 _MAX_POINTER_DEPTH = 4
+#: How deep array and pointer types are followed when building a declarator; deeper (or cyclic) types degrade to
+#: byte arrays or ``void*``.
+_MAX_NESTING = 64
+#: Cancellation is polled every this many structs while selecting, naming and laying them out.
+_CANCEL_EVERY = 256
 
 
 @dataclass(frozen=True)
@@ -179,19 +185,28 @@ class _Builder:
         self.typedef_refs: Dict[int, str] = {}
         self.typedefs: Dict[int, CTypedef] = {}
         self.used_names: Set[str] = set(HELPER_NAMES)
+        #: base name -> the next numeric suffix worth trying (every smaller one is taken already)
+        self._next_suffix: Dict[str, int] = {}
+        #: array/pointer types whose declarator is being built (a cycle ends there)
+        self._visiting: Set[int] = set()
         #: interface address -> ((itab name, itab ref), (iface name, iface ref))
         self.ifaces: Dict[int, Tuple[Tuple[str, str], Tuple[str, str]]] = {}
 
     def unique_name(self, wanted: str) -> Tuple[str, str]:
         """``(name, ref)`` for a new type name derived from ``wanted``."""
         if self.quoted and _quotable(wanted):
-            name, counter = wanted, 2
-            while name in self.used_names:
+            name = wanted
+            if name in self.used_names:
+                # names are never removed from used_names, so every suffix below the stored one is taken
+                counter = self._next_suffix.get(wanted, 2)
                 name = f"{wanted}_{counter}"
-                counter += 1
+                while name in self.used_names:
+                    counter += 1
+                    name = f"{wanted}_{counter}"
+                self._next_suffix[wanted] = counter + 1
             self.used_names.add(name)
             return name, (name if _IDENT.match(name) and name not in C_KEYWORDS else f"`{name}`")
-        name = c_identifier(wanted, self.used_names, prefix="go_")
+        name = c_identifier(wanted, self.used_names, prefix="go_", counters=self._next_suffix)
         return name, name
 
     def iface(self, t: GoType) -> Tuple[Tuple[str, str], Tuple[str, str]]:
@@ -203,14 +218,16 @@ class _Builder:
         return self.ifaces[t.address]
 
     # -------------------------------------------------------------- naming
-    def assign_names(self, candidates: List[GoType], anonymous_prefix: str) -> Dict[int, Tuple[str, str]]:
+    def assign_names(self, candidates: List[GoType], anonymous_prefix: str,
+                     should_cancel: Optional[Callable[[], bool]] = None) -> Dict[int, Tuple[str, str]]:
         """``{address: (name, ref)}``; Go names shared by several types get their full package path."""
         counts: Dict[str, int] = {}
         for t in candidates:
             if t.named and t.name:
                 counts[t.name] = counts.get(t.name, 0) + 1
         result: Dict[int, Tuple[str, str]] = {}
-        for t in sorted(candidates, key=lambda c: (c.name, c.address)):
+        for index, t in enumerate(sorted(candidates, key=lambda c: (c.name, c.address))):
+            _poll(should_cancel, index)
             if t.named and t.name:
                 wanted = t.name
                 if counts[wanted] > 1 and t.pkg_path and "." in wanted:
@@ -221,8 +238,13 @@ class _Builder:
         return result
 
     # -------------------------------------------------------------- C types
-    def ctype(self, addr: int) -> Optional[Tuple[str, str]]:
-        """``(base, suffix)`` declarator parts for a field of type ``addr``, ``None`` if inexpressible."""
+    def ctype(self, addr: int, nest: int = 0) -> Optional[Tuple[str, str]]:
+        """``(base, suffix)`` declarator parts for a field of type ``addr``, ``None`` if inexpressible.
+
+        ``nest`` counts the array and pointer levels followed so far; a cyclic
+        type (``type T *[1]T``) or one nested deeper than ``_MAX_NESTING``
+        levels is inexpressible.
+        """
         t = self.types.get(addr)
         if t is None:
             return None
@@ -231,17 +253,23 @@ class _Builder:
             return self.typedef_refs[addr], ""
         if addr in self.struct_refs:
             return f"struct {self.struct_refs[addr]}", ""
-        if kind == Kind.Array:
-            if t.elem is None or t.length is None:
-                return None
-            inner = self.ctype(t.elem)
-            if inner is None:
-                return None
-            return inner[0], f"[{t.length:#x}]{inner[1]}"
-        base = self.scalar(t)
-        return (base, "") if base is not None else None
+        if nest > _MAX_NESTING or addr in self._visiting:
+            return None
+        self._visiting.add(addr)
+        try:
+            if kind == Kind.Array:
+                if t.elem is None or t.length is None:
+                    return None
+                inner = self.ctype(t.elem, nest + 1)
+                if inner is None:
+                    return None
+                return inner[0], f"[{t.length:#x}]{inner[1]}"
+            base = self.scalar(t, nest=nest + 1)
+            return (base, "") if base is not None else None
+        finally:
+            self._visiting.discard(addr)
 
-    def scalar(self, t: GoType, depth: int = 0) -> Optional[str]:
+    def scalar(self, t: GoType, depth: int = 0, nest: int = 0) -> Optional[str]:
         kind = t.kind
         if kind == Kind.Bool:
             return "bool" if t.size == 1 else _UNSIGNED.get(t.size)
@@ -277,14 +305,17 @@ class _Builder:
                 return f"struct {self.struct_refs[t.elem]}*"
             if target.named and t.elem in self.typedef_refs:
                 return f"{self.typedef_refs[t.elem]}*"
+            if nest > _MAX_NESTING:
+                return "void*"
             if target.kind == Kind.Array and target.elem is not None:
                 element = self.types.get(target.elem)
-                inner_parts = self.ctype(target.elem) if element is not None and element.kind != Kind.Array else None
+                inner_parts = (self.ctype(target.elem, nest + 1) if element is not None and element.kind != Kind.Array
+                               else None)
                 if inner_parts is not None and not inner_parts[1]:
                     return f"{inner_parts[0]}*"  # pointer to the first element
                 return "void*"
             if target.kind != Kind.Struct:
-                inner = self.scalar(target, depth + 1)
+                inner = self.scalar(target, depth + 1, nest + 1)
                 if inner is not None and inner != "void*":
                     return f"{inner}*"
             return "void*"
@@ -295,7 +326,15 @@ def _quotable(name: str) -> bool:
     return 0 < len(name) <= 256 and "`" not in name and all(0x20 <= ord(c) < 0x7F for c in name)
 
 
-def _member_name(name: str, used: Set[str], quoted: bool, index: int) -> str:
+def _poll(should_cancel: Optional[Callable[[], bool]], index: int) -> None:
+    """Poll after every ``_CANCEL_EVERY`` items (not before the first one: small builds are not interrupted)."""
+    if should_cancel is not None and index and index % _CANCEL_EVERY == 0 and should_cancel():
+        raise AnalysisCancelled("building the type declarations was cancelled")
+
+
+def _member_name(name: str, used: Set[str], quoted: bool, index: int,
+                 counters: Optional[Dict[str, int]] = None) -> str:
+    """A unique member identifier; ``counters`` (one per struct) remembers the next free suffix per base name."""
     if not name or name == "_":
         name = f"_blank{index}"
     if _IDENT.match(name) and name not in C_KEYWORDS:
@@ -306,10 +345,20 @@ def _member_name(name: str, used: Set[str], quoted: bool, index: int) -> str:
         ident = c_identifier(name, None, prefix="f_")
         if ident in C_KEYWORDS:
             ident += "_"
-    candidate, counter = ident, 2
-    while candidate in used:
-        candidate = f"{ident}_{counter}" if not ident.endswith("`") else f"{ident[:-1]}_{counter}`"
-        counter += 1
+
+    def suffixed(counter: int) -> str:
+        return f"{ident}_{counter}" if not ident.endswith("`") else f"{ident[:-1]}_{counter}`"
+
+    candidate = ident
+    if candidate in used:
+        # names are never removed from used, so every suffix below the stored one is taken
+        counter = counters.get(ident, 2) if counters is not None else 2
+        candidate = suffixed(counter)
+        while candidate in used:
+            counter += 1
+            candidate = suffixed(counter)
+        if counters is not None:
+            counters[ident] = counter + 1
     used.add(candidate)
     return candidate
 
@@ -340,13 +389,16 @@ def _by_value_structs(types: Mapping[int, GoType], addr: Optional[int], depth: i
 def build_c_definitions(types: Mapping[int, GoType], ptrsize: int = 8, *, quoted_names: bool = True,
                         include_anonymous: bool = True, max_structs: int = MAX_STRUCTS,
                         itab: Optional[Tuple[Optional[int], int]] = None,
-                        interfaces: Iterable[int] = ()) -> CDefinitions:
+                        interfaces: Iterable[int] = (),
+                        should_cancel: Optional[Callable[[], bool]] = None) -> CDefinitions:
     """Declarations for every named struct in ``types`` (and anonymous structs they embed or point to).
 
     ``itab`` is ``(hash offset or None, fun offset)`` of the binary's itab
     layout (see ``TypeLayout.itab_offsets``; the Go 1.10+ layout when
     omitted).  ``interfaces`` names interface types that need an ``itab:``
     struct even if no field uses them (the interfaces of the binary's itabs).
+    ``should_cancel`` is polled while the structs are selected, named and
+    laid out; :class:`~.errors.AnalysisCancelled` is raised when it returns true.
     """
     if ptrsize not in (4, 8):
         raise ValueError("pointer size must be 4 or 8")
@@ -358,7 +410,10 @@ def build_c_definitions(types: Mapping[int, GoType], ptrsize: int = 8, *, quoted
     selected: List[GoType] = []
     chosen: Set[int] = set()
     queue = deque(named)
+    steps = 0
     while queue:
+        _poll(should_cancel, steps)
+        steps += 1
         t = queue.popleft()
         if t.address in chosen:
             continue
@@ -390,7 +445,7 @@ def build_c_definitions(types: Mapping[int, GoType], ptrsize: int = 8, *, quoted
             if ft is not None and _typedef_candidate(ft) and ft.address not in aliased \
                     and builder.scalar(ft) is not None:
                 aliased[ft.address] = ft
-    assigned = builder.assign_names(selected + list(aliased.values()), "anon_struct_")
+    assigned = builder.assign_names(selected + list(aliased.values()), "anon_struct_", should_cancel)
     names = {t.address: assigned[t.address][0] for t in selected}
     for t in selected:
         builder.struct_refs[t.address] = assigned[t.address][1]
@@ -408,7 +463,8 @@ def build_c_definitions(types: Mapping[int, GoType], ptrsize: int = 8, *, quoted
     while live:
         structs = {}
         failed: List[Tuple[int, str]] = []
-        for t in live:
+        for index, t in enumerate(live):
+            _poll(should_cancel, index)
             result = _layout(builder, t, names[t.address])
             if isinstance(result, str):
                 failed.append((t.address, result))
@@ -448,6 +504,7 @@ def _itab_structs(builder: _Builder) -> Tuple[Tuple[CStruct, ...], Tuple[Tuple[i
                                                                          key=lambda item: item[1][0][0]):
         iface = builder.types[addr]
         used = {"inter", "type", "link", "hash"}
+        counters: Dict[str, int] = {}
         members = []
         cursor = 0
         for decl in fixed:
@@ -457,7 +514,7 @@ def _itab_structs(builder: _Builder) -> Tuple[Tuple[CStruct, ...], Tuple[Tuple[i
             members.append(CMember(cursor, size, text, padding))
             cursor += size
         for index, method in enumerate(iface.imethods):
-            member = _member_name(method.name, used, builder.quoted, index)
+            member = _member_name(method.name, used, builder.quoted, index, counters)
             members.append(CMember(fun_at + index * p, p, f"void* {member}"))
         size = fun_at + p * len(iface.imethods)
         itabs.append(CStruct(itab_name, itab_ref, size, tuple(members), addr))
@@ -473,14 +530,28 @@ def _typedef_candidate(t: GoType) -> bool:
             and t.kind not in (Kind.Struct, Kind.Array))
 
 
+def _next_offsets(fields: List[Tuple[int, GoField]], size: int) -> List[int]:
+    """For each field (sorted by offset): the offset of the first later field that starts after it, else ``size``."""
+    count = len(fields)
+    result = [size] * count
+    following = size
+    for k in reversed(range(count)):
+        if k + 1 < count and fields[k + 1][1].offset > fields[k][1].offset:
+            following = fields[k + 1][1].offset
+        result[k] = following
+    return result
+
+
 def _layout(builder: _Builder, t: GoType, name: str):
     members: List[CMember] = []
     used: Set[str] = set()
+    counters: Dict[str, int] = {}
     cursor = 0
     fields = sorted(enumerate(t.fields), key=lambda pair: (pair[1].offset, pair[0]))
+    next_offsets = _next_offsets(fields, t.size)
     for position, (index, item) in enumerate(fields):
         ft = builder.types.get(item.type_addr)
-        next_offset = next((f.offset for _i, f in fields[position + 1:] if f.offset > item.offset), t.size)
+        next_offset = next_offsets[position]
         size = ft.size if ft is not None else next_offset - item.offset
         if size == 0:
             continue
@@ -489,7 +560,7 @@ def _layout(builder: _Builder, t: GoType, name: str):
         if item.offset > cursor:
             members.append(CMember(cursor, item.offset - cursor,
                                    f"uint8_t _pad_{cursor:x}[{item.offset - cursor:#x}]", True))
-        ident = _member_name(item.name, used, builder.quoted, index)
+        ident = _member_name(item.name, used, builder.quoted, index, counters)
         parts = builder.ctype(item.type_addr) if ft is not None else None
         if parts is None:
             decl = f"uint8_t {ident}[{size:#x}]"

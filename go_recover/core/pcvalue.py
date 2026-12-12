@@ -10,8 +10,8 @@ is still at the entry (the very first pair may legitimately have delta 0).
 
 :func:`decode_pcvalue` returns the pairs as ``(end_pc, value)`` tuples in
 table order, which :func:`encode_pcvalue` turns back into the identical bytes
-(for minimally encoded input).  Decoding follows ``debug/gosym``
-(``LineTable.step``) and ``runtime.step``.
+(for minimally encoded input).  The format is the one described in the
+public "Go 1.2 Runtime Symbol Information" design document.
 """
 
 from __future__ import annotations

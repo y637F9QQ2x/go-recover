@@ -1,6 +1,6 @@
 """Go pclntab: the function table, function names and pc-value tables.
 
-Supported layouts, identified by the header magic (``debug/gosym``):
+Supported layouts, identified by the header magic:
 
 =========  ==========  =====================================================
 version    magic       layout
@@ -19,6 +19,9 @@ version    magic       layout
 =========  ==========  =====================================================
 
 Both byte orders are accepted.  :func:`build_pclntab` writes all four layouts.
+The layouts are taken from the public "Go 1.2 Runtime Symbol Information"
+design document and the Go runtime sources of each release; the code here is
+an independent implementation.
 
 Besides the function table, :class:`PclnTab` decodes the ``pcdata`` and
 ``funcdata`` arrays that follow each ``_func`` record, which gives the inline
@@ -37,9 +40,10 @@ import struct
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
-from .errors import LimitError, ParseError
-from .pcvalue import PCRange, decode_pcvalue, encode_pcvalue, first_pcvalue, pcvalue_at, pcvalue_ranges
-from .reader import Buffer, ByteReader
+from .errors import AnalysisCancelled, LimitError, ParseError
+from .pcvalue import (MAX_PCVALUE_ENTRIES, PCRange, decode_pcvalue, encode_pcvalue, first_pcvalue, pcvalue_at,
+                      pcvalue_ranges)
+from .reader import Buffer, ByteReader, find_all
 
 __all__ = [
     "MAX_FILES",
@@ -71,6 +75,8 @@ _NO_CU = 0xFFFFFFFF
 #: Hard caps on inline trees.
 MAX_INLINE_ENTRIES = 1 << 14
 MAX_INLINE_DEPTH = 64
+#: Functab values :func:`parse_pclntab` unpacks per ``struct.unpack_from`` call.
+_FUNCTAB_CHUNK = 1 << 16
 
 #: ``(addr, size) -> bytes or None``: reads memory outside the pclntab (funcdata lives in rodata).
 MemReader = Callable[[int, int], Optional[bytes]]
@@ -357,12 +363,32 @@ class PclnTab:
                 min(len(self.data), self.header.offset + self.header.functab_offset))
 
     def decode_table(self, entry: FuncEntry, table_offset: int) -> List[Tuple[int, int]]:
-        """Decode one of ``entry``'s pc-value tables (``[]`` when the offset is 0)."""
+        """Decode one of ``entry``'s pc-value tables (``[]`` when the offset is 0).
+
+        The linker emits a pair only at a real instruction boundary, so a
+        table of a function of known size has at most ``size / quantum``
+        pairs (plus slack); longer tables are rejected with
+        :class:`LimitError`.  That outcome does not depend on the function
+        entry, so it is remembered per table: functions that share one
+        hostile table pay for decoding it once.
+        """
         if table_offset == 0:
             return []
         start, end = self.pctab_bounds()
-        return decode_pcvalue(self.data, start + table_offset, quantum=self.header.quantum, start_pc=entry.pc,
-                              limit=end)
+        quantum = self.header.quantum
+        size = entry.size
+        max_entries = MAX_PCVALUE_ENTRIES if size == 0 else min(MAX_PCVALUE_ENTRIES, size // quantum + 2)
+        key = ("pcvalue-limit", start + table_offset, max_entries)
+        known = self._cache.get(key)
+        if known is not None:
+            message, offset = known  # type: ignore[misc]
+            raise LimitError(message, offset)
+        try:
+            return decode_pcvalue(self.data, start + table_offset, quantum=quantum, start_pc=entry.pc, limit=end,
+                                  max_entries=max_entries)
+        except LimitError as exc:
+            self._cache[key] = (exc.message, exc.offset)
+            raise
 
     def line_table(self, entry: FuncEntry) -> List[Tuple[int, int]]:
         return self.decode_table(entry, entry.pcln)
@@ -425,8 +451,18 @@ class PclnTab:
         end = min(len(self.data), header.offset + header.pctab_offset)
         if start >= end:
             return []
-        parts = bytes(self.data[start:end]).split(b"\0")
-        return [p.decode("utf-8", "replace") for p in parts[:min(header.nfiles, len(parts))]]
+        # walk the NUL-terminated names one by one: splitting the whole region at once would build one list entry
+        # per NUL byte of a hostile region in a single call
+        data = self.data
+        names: List[str] = []
+        pos = start
+        while len(names) < header.nfiles:
+            nul = data.find(b"\0", pos, min(end, pos + MAX_NAME_LEN + 1))  # type: ignore[union-attr]
+            if nul < 0:
+                break
+            names.append(bytes(data[pos:nul]).decode("utf-8", "replace"))
+            pos = nul + 1
+        return names
 
     # -------------------------------------------------------------- pcdata / funcdata / inline trees
     def _fixed_size(self) -> int:
@@ -706,9 +742,15 @@ class PclnTab:
                 result.append(SourceRange(start, end, file_name, line, inlined))
         return result
 
-    def find_line(self, file_name: str, line: int) -> Optional[int]:
-        """First pc (in functab order) generated for ``file_name:line`` (``LineTable.LineToPC``)."""
+    def find_line(self, file_name: str, line: int, *,
+                  should_cancel: Optional[Callable[[], bool]] = None) -> Optional[int]:
+        """First pc (in functab order) generated for ``file_name:line`` (``LineTable.LineToPC``).
+
+        ``should_cancel`` is polled for every function.
+        """
         for entry in self.func_entries:
+            if should_cancel is not None and should_cancel():
+                raise AnalysisCancelled("line search cancelled")
             if not entry.pcfile or not entry.pcln:
                 continue
             if self.header.version is not PclnVersion.V12 and entry.cu_offset in (None, _NO_CU):
@@ -846,9 +888,8 @@ def parse_pclntab(data: Buffer, offset: int = 0, version: Union[None, str, PclnV
         raise LimitError(f"pclntab has {header.nfunc} functions (limit {max_funcs})", offset)
     order = ">" if header.big_endian else "<"
     fsize = header.field_size
-    count = 2 * header.nfunc + 1
+    code = "I" if fsize == 4 else "Q"
     functab = offset + header.functab_offset
-    values = struct.unpack_from(f"{order}{count}{'I' if fsize == 4 else 'Q'}", data, functab)
     modern = header.version.offset_functab
     start_base = (header.text_start if text_start is None else text_start) if modern else 0
 
@@ -870,12 +911,22 @@ def parse_pclntab(data: Buffer, offset: int = 0, version: Union[None, str, PclnV
     kept: List[Tuple[tuple, int, int, int, int, str, bool]] = []
     invalid = holes = mismatches = 0
     previous = -1
+    # the functab is unpacked in chunks (one value of overlap gives the last entry's end): one unpack of millions of
+    # values would hold the GIL for the whole call
+    per_chunk = max(1, _FUNCTAB_CHUNK // 2)
+    values: Tuple[int, ...] = ()
+    first = 0
     for index in range(header.nfunc):
-        raw_pc, func_off = values[2 * index], values[2 * index + 1]
+        if index - first >= per_chunk or index == 0:
+            first = index
+            take = min(per_chunk, header.nfunc - first)
+            values = struct.unpack_from(f"{order}{2 * take + 1}{code}", data, functab + 2 * first * fsize)
+        at = 2 * (index - first)
+        raw_pc, func_off = values[at], values[at + 1]
         if func_off == hole:
             holes += 1
             continue
-        raw_end = values[2 * index + 2]
+        raw_end = values[at + 2]
         pos = func_base + func_off
         if pos + fmt.size > size or raw_end < raw_pc or raw_pc < previous:
             invalid += 1
@@ -921,7 +972,8 @@ def parse_pclntab(data: Buffer, offset: int = 0, version: Union[None, str, PclnV
             args=fields[2], deferreturn=deferreturn, pcsp=fields[4], pcfile=fields[5], pcln=fields[6],
             npcdata=fields[7], cu_offset=cu_offset, start_line=start_line, func_id=func_id, flag=flag,
             nfuncdata=nfuncdata, func_pos=pos, entry_mismatch=mismatch))
-    return PclnTab(header=header, func_entries=tuple(entries), end_pc=address(values[-1]), text_start=start_base,
+    (last,) = struct.unpack_from(f"{order}{code}", data, functab + 2 * header.nfunc * fsize)
+    return PclnTab(header=header, func_entries=tuple(entries), end_pc=address(last), text_start=start_base,
                    invalid_entries=invalid, holes=holes, data=data, base=base, gofunc=gofunc, mem=mem,
                    entry_mismatches=mismatches, go_minor=go_minor)
 
@@ -971,14 +1023,16 @@ def _probe(data: Buffer, header: PclnHeader) -> bool:
     return good > 0
 
 
-def iter_pclntab_candidates(data: Buffer, *, base: int = 0) -> Iterator[PclnHeader]:
+def iter_pclntab_candidates(data: Buffer, *, base: int = 0,
+                            check: Optional[Callable[[], None]] = None) -> Iterator[PclnHeader]:
     """Headers of every plausible pclntab in ``data``, in offset order.
 
     A candidate needs one of the four magics (either byte order) at a 4-byte
     aligned address (``base`` is the address of ``data[0]``), zero padding, a
     valid quantum and pointer size, consistent header offsets, and leading
     functab entries that are sorted and agree with their ``_func`` records and
-    readable names.
+    readable names.  The magic search runs in windows; ``check`` is called
+    between them and may raise to stop it.
     """
     patterns = []
     for magic in MAGICS:
@@ -986,12 +1040,12 @@ def iter_pclntab_candidates(data: Buffer, *, base: int = 0) -> Iterator[PclnHead
         patterns.append(magic.to_bytes(4, "big") + b"\0\0")
     hits = set()
     for pattern in patterns:
-        pos = data.find(pattern)
-        while pos >= 0 and len(hits) < 1 << 16:
+        for pos in find_all(data, pattern, check=check):
+            if len(hits) >= 1 << 16:
+                break
             if (base + pos) % 4 == 0 and pos + 8 <= len(data) and data[pos + 6] in (1, 2, 4) \
                     and data[pos + 7] in (4, 8):
                 hits.add(pos)
-            pos = data.find(pattern, pos + 1)
     for pos in sorted(hits):
         try:
             header = parse_pclntab_header(data, pos)

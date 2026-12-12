@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Mapping, Optional, Set
+from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Set, Tuple
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .types import GoType
@@ -69,18 +69,31 @@ def sanitize_symbol(name: str, max_len: int = MAX_SYMBOL_LEN) -> str:
     return text
 
 
-def c_identifier(name: str, used: Optional[Set[str]] = None, *, prefix: str = "t_") -> str:
-    """A C identifier derived from ``name``; unique within ``used`` (which is updated) if given."""
+def c_identifier(name: str, used: Optional[Set[str]] = None, *, prefix: str = "t_",
+                 counters: Optional[Dict[str, int]] = None) -> str:
+    """A C identifier derived from ``name``; unique within ``used`` (which is updated) if given.
+
+    A taken identifier gets the first free ``_2``, ``_3``, ... suffix.
+    ``counters`` (kept by the caller across calls with the same ``used``)
+    remembers the next suffix worth trying per identifier, so many
+    colliding names cost linear instead of quadratic time; the result is
+    the same because names are never removed from ``used``.
+    """
     ident = re.sub(r"[^0-9A-Za-z_]", "_", name)
     ident = re.sub(r"__+", "_", ident).strip("_") or "anon"
     if ident[0].isdigit() or ident in C_KEYWORDS:
         ident = prefix + ident
     ident = ident[:200]
     if used is not None:
-        candidate, counter = ident, 2
-        while candidate in used:
+        candidate = ident
+        if candidate in used:
+            counter = counters.get(ident, 2) if counters is not None else 2
             candidate = f"{ident}_{counter}"
-            counter += 1
+            while candidate in used:
+                counter += 1
+                candidate = f"{ident}_{counter}"
+            if counters is not None:
+                counters[ident] = counter + 1
         used.add(candidate)
         ident = candidate
     return ident
@@ -91,54 +104,59 @@ def is_default_function_name(name: str) -> bool:
     return bool(_DEFAULT_NAME.match(name))
 
 
-def _without_instantiation(name: str) -> str:
-    start = name.find("[")
-    if start < 0:
-        return name
-    end = name.rfind("]")
-    if end < 0:
-        return name
-    return name[:start] + name[end + 1:]
+def _symbol_shape(name: str) -> Tuple[int, int, int, int]:
+    """Separator positions of a function symbol, counting only characters outside square brackets.
+
+    Returns ``(slash, first, last, final)``: the last ``/``, the first and
+    the last ``.`` after it, and the last ``.`` anywhere (-1 when absent).
+    Brackets hold the type arguments of generic code (``pkg.F[a/b.T]``),
+    whose own slashes and dots are not separators; an unclosed ``[`` hides
+    the rest of the name.
+    """
+    if "[" not in name:
+        slash = name.rfind("/")
+        return slash, name.find(".", slash + 1), name.rfind(".", slash + 1), name.rfind(".")
+    depth = 0
+    slash = -1
+    dots: List[int] = []
+    for index, char in enumerate(name):
+        if char == "[":
+            depth += 1
+        elif char == "]":
+            depth = max(0, depth - 1)
+        elif depth == 0 and char == "/":
+            slash = index
+        elif depth == 0 and char == ".":
+            dots.append(index)
+    after = [dot for dot in dots if dot > slash]
+    return slash, after[0] if after else -1, after[-1] if after else -1, dots[-1] if dots else -1
 
 
 def package_name(name: str, *, modern: bool = True) -> str:
-    """Package path of a function symbol (``debug/gosym.Sym.PackageName``).
+    """The import path part of a function symbol such as ``example.com/x/pkg.(*T).Method``.
 
-    ``modern`` selects the Go 1.20+ prefixes of compiler-generated symbols
-    (``go:``, ``type:``); otherwise the older ``go.``/``type.`` are used.
+    A symbol is ``<import path>.<name>``: the path runs up to the first
+    ``.`` after its last ``/``.  Compiler-generated symbols belong to no
+    package: since Go 1.20 they start with ``go:`` or ``type:``
+    (``modern``), before with ``go.`` or ``type.``.
     """
-    stripped = _without_instantiation(name)
-    prefixes = ("go:", "type:") if modern else ("go.", "type.")
-    if stripped.startswith(prefixes):
+    if name.startswith(("go:", "type:") if modern else ("go.", "type.")):
         return ""
-    pathend = max(stripped.rfind("/"), 0)
-    dot = stripped.find(".", pathend)
-    return stripped[:dot] if dot >= 0 else ""
+    _slash, first, _last, _final = _symbol_shape(name)
+    return name[:first] if first >= 0 else ""
 
 
 def receiver_name(name: str) -> str:
-    """Receiver of a method symbol, e.g. ``(*T)`` (``debug/gosym.Sym.ReceiverName``)."""
-    stripped = _without_instantiation(name)
-    pathend = max(stripped.rfind("/"), 0)
-    left = stripped.find(".", pathend)
-    right = stripped.rfind(".", pathend)
-    if left < 0 or right < 0 or left == right:
-        return ""
-    right = name.rfind(".", pathend)
-    return name[left + 1:right]
+    """The receiver of a method symbol, e.g. ``(*T)`` of ``pkg.(*T).Method`` (``""`` for a plain function)."""
+    _slash, first, last, _final = _symbol_shape(name)
+    return name[first + 1:last] if 0 <= first < last else ""
 
 
 def base_name(name: str) -> str:
-    """Name without package and receiver (``debug/gosym.Sym.BaseName``)."""
-    stripped = _without_instantiation(name)
-    dot = stripped.rfind(".")
-    if dot < 0:
-        return name
-    if name != stripped:
-        bracket = name.find("[")
-        if dot > bracket:
-            dot = name.rfind(".")
-    return name[dot + 1:]
+    """The function or method name of a symbol, without its package and receiver."""
+    _slash, _first, last, final = _symbol_shape(name)
+    cut = last if last >= 0 else final
+    return name[cut + 1:] if cut >= 0 else name
 
 
 def type_symbol(type_name: str, *, modern: bool = True) -> str:
