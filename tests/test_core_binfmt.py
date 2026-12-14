@@ -464,3 +464,57 @@ def test_chained_fixup_steps_are_capped(monkeypatch):
     monkeypatch.setattr(binfmt, "MAX_FIXUPS", 1)
     with pytest.raises(LimitError, match="chained fixup steps"):
         parse_container(go.data)
+
+
+# --------------------------------------------------------------------------- repeated relocation tables
+
+
+def test_elf_section_headers_naming_one_rela_table_are_read_once():
+    from go_recover.core.binfmt import _elf_fixups, _elf_rela_tables
+    from go_recover.core.reader import ByteReader
+
+    rela = rela_entries([(0x408000 + 8 * i, 0x401000 + i) for i in range(4)])
+    data = bytes(0x100) + rela
+    raw = [(".rela.dyn", 4, 2, 0, 0x100, len(rela))] * 1000  # 1000 headers, one table
+    tables = _elf_rela_tables(ByteReader(data), raw, [], None, True)
+    assert tables == [(0x100, len(rela))]
+    assert len(_elf_fixups(ByteReader(data), 62, True, tables)) == 4
+    # overlapping and touching ranges on the same entry boundaries merge; other boundaries stay separate
+    raw = [(".a", 4, 2, 0, 0x100, 48), (".b", 4, 2, 0, 0x118, 48), (".c", 4, 2, 0, 0x148, 24),
+           (".d", 4, 2, 0, 0x101, 24), (".e", 4, 2, 0, 0x200, 0), (".f", 4, 0, 0, 0x300, 24)]
+    assert _elf_rela_tables(ByteReader(data), raw, [], None, True) == [(0x100, 0x60), (0x101, 24)]
+    assert _elf_rela_tables(ByteReader(data), [(".r", 4, 2, 0, 0x100, 24)] * 3, [], None, False) == [(0x100, 24)]
+
+
+def _chained(segment_count, *, page_size=0x40):
+    """``segment_count`` segments with distinct seg_info records, all mapping the same 64 file bytes of chains."""
+    from go_recover.core.binfmt import Segment
+
+    body = bytearray()
+    for i in range(8):  # one chain of 8 rebases, 8 bytes apart (next = 2 four-byte strides)
+        body += struct.pack("<Q", (0x1000 + i) | ((2 if i < 7 else 0) << 51))
+    header_at = 0x100
+    starts_at = header_at + 32
+    info_at = starts_at + 4 + 4 * segment_count
+    blob = bytearray(body) + bytes(header_at - len(body))
+    blob += struct.pack("<II", 0, starts_at - header_at) + bytes(24)
+    blob += struct.pack("<I", segment_count)
+    infos = bytearray()
+    for i in range(segment_count):
+        blob += struct.pack("<I", info_at - starts_at + len(infos))
+        infos += struct.pack("<IHHQIH", 24, page_size, 2, 0, 0, 1) + struct.pack("<H", 0)
+    blob += infos
+    segments = [Segment(f"S{i}", 0x10000 * (i + 1), 0x40, 0, 0x40) for i in range(segment_count)]
+    return bytes(blob), (header_at, len(blob) - header_at), segments
+
+
+def test_chained_fixups_walk_shared_file_bytes_once():
+    from go_recover.core.binfmt import _chained_fixups
+    from go_recover.core.reader import ByteReader
+
+    data, where, segments = _chained(1)
+    fixups, notes = _chained_fixups(ByteReader(data), 0, where, segments)
+    assert notes == [] and [v for _a, v in fixups] == [0x1000 + i for i in range(8)]
+    data, where, segments = _chained(500)  # 500 segments over the same 64 bytes: still one walk
+    fixups, _notes = _chained_fixups(ByteReader(data), 0, where, segments)
+    assert len(fixups) == 8 and {a for a, _v in fixups} == {0x10000 + 8 * i for i in range(8)}

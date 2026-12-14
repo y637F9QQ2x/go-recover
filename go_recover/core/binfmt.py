@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import bisect
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from .errors import LimitError, ParseError
 from .image import MemoryImage, Region
@@ -225,7 +225,7 @@ def _elf_rela_tables(r: ByteReader, raw_sections: Sequence[Tuple[int, int, int, 
     tables = [(offset, size) for _name, sh_type, flags, _addr, offset, size in raw_sections
               if sh_type == _SHT_RELA and flags & _SHF_ALLOC and size]
     if tables or dynamic is None:
-        return tables
+        return _merged_tables(tables, 24 if is64 else 12)
     offset, size = dynamic
     entry = 16 if is64 else 8
     rela = relasz = None
@@ -244,6 +244,22 @@ def _elf_rela_tables(r: ByteReader, raw_sections: Sequence[Tuple[int, int, int, 
         return []
     file_off = _vaddr_to_offset(segments, rela)
     return [] if file_off is None else [(file_off, relasz)]
+
+
+def _merged_tables(tables: Sequence[Tuple[int, int]], entry: int) -> List[Tuple[int, int]]:
+    """``tables`` with duplicates and overlaps merged, so every relocation entry is read once.
+
+    Many section headers can name one relocation table; ranges merge only when they overlap (or touch) on the
+    same entry boundaries, so the entries read stay those of the original tables.
+    """
+    merged: Dict[int, List[List[int]]] = {}
+    for offset, size in sorted(set(tables)):
+        runs = merged.setdefault(offset % entry, [])
+        if runs and offset <= runs[-1][1]:
+            runs[-1][1] = max(runs[-1][1], offset + size)
+        else:
+            runs.append([offset, offset + size])
+    return sorted((start, end - start) for runs in merged.values() for start, end in runs)
 
 
 def _elf_fixups(r: ByteReader, machine: int, is64: bool, tables: Sequence[Tuple[int, int]]) -> List[Tuple[int, int]]:
@@ -514,8 +530,10 @@ def _chained_fixups(r: ByteReader, start: int, where: Tuple[int, int], segments:
         raise LimitError(f"chained fixups name {seg_count} segments", starts)
     # A crafted file can point every segment at one seg_info, or every page (page_size 0) at one chain: each
     # seg_info and each chain of a segment is walked once, and every chain step (rebase or bind) counts against
-    # MAX_FIXUPS.  (Segments are visited once each, so a set of chain starts per segment is enough.)
+    # MAX_FIXUPS.  Many segments with distinct seg_info records can map the same file bytes, so every file
+    # position is walked once in all (a valid file never maps one fixup location from two segments).
     infos_seen = set()
+    walked: Set[int] = set()
     steps = 0
     for index in range(min(seg_count, len(segments))):
         info = r.u32(starts + 4 + 4 * index)
@@ -542,8 +560,9 @@ def _chained_fixups(r: ByteReader, start: int, where: Tuple[int, int], segments:
             chains_seen.add(offset)
             for _step in range(page_size // 4 + 1):
                 file_pos = start + segment.offset + offset
-                if offset + 8 > segment.file_size or not r.in_bounds(file_pos, 8):
+                if offset + 8 > segment.file_size or not r.in_bounds(file_pos, 8) or file_pos in walked:
                     break
+                walked.add(file_pos)
                 steps += 1
                 if steps > MAX_FIXUPS:
                     raise LimitError(f"more than {MAX_FIXUPS} chained fixup steps", file_pos)

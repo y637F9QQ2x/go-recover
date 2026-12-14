@@ -75,6 +75,8 @@ _NO_CU = 0xFFFFFFFF
 #: Hard caps on inline trees.
 MAX_INLINE_ENTRIES = 1 << 14
 MAX_INLINE_DEPTH = 64
+#: Inline trees one :class:`PclnTab` keeps decoded (least recently used are dropped first).
+_INLINE_TREE_CACHE = 256
 #: Functab values :func:`parse_pclntab` unpacks per ``struct.unpack_from`` call.
 _FUNCTAB_CHUNK = 1 << 16
 #: Smallest budget for the function name bytes one :func:`parse_pclntab` call references in all.  The budget is
@@ -272,6 +274,12 @@ class InlineTree:
     index_table: Tuple[Tuple[int, int], ...]
     calls: Dict[int, InlinedCall]
     layout: str
+    #: End pcs of ``index_table`` (derived), for bisecting it without rebuilding the list per lookup.
+    ends: Tuple[int, ...] = field(default=(), repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if len(self.ends) != len(self.index_table):
+            object.__setattr__(self, "ends", tuple(end for end, _value in self.index_table))
 
 
 # (pcdata index, funcdata index, record layout) of the inline tree, per generation.
@@ -548,9 +556,15 @@ class PclnTab:
 
     def inline_tree(self, entry: FuncEntry) -> Optional[InlineTree]:
         """The inline tree of ``entry`` (``None`` if it has none or it cannot be read)."""
-        key = ("inline", entry.func_pos, entry.pc)
-        if key in self._cache:
-            return self._cache[key]  # type: ignore[return-value]
+        trees = self._cache.get("inline-trees")
+        if not isinstance(trees, dict):
+            trees = {}
+            self._cache["inline-trees"] = trees
+        key = (entry.func_pos, entry.pc)
+        if key in trees:
+            cached = trees.pop(key)
+            trees[key] = cached  # most recently used last
+            return cached  # type: ignore[return-value]
         tree: Optional[InlineTree] = None
         for pcdata, funcdata, layout in self._inline_configs():
             try:
@@ -561,7 +575,9 @@ class PclnTab:
                 if self.header.version is PclnVersion.V12:
                     self._cache["inline-config"] = (pcdata, funcdata, layout)
                 break
-        self._cache[key] = tree
+        trees[key] = tree
+        while len(trees) > _INLINE_TREE_CACHE:
+            del trees[next(iter(trees))]  # bounded: a tree can hold MAX_INLINE_ENTRIES calls
         return tree
 
     def _decode_inline_tree(self, entry: FuncEntry, pcdata: int, funcdata: int, layout: str
@@ -585,33 +601,40 @@ class PclnTab:
             return None
         order = ">" if self.header.big_endian else "<"
         calls: Dict[int, InlinedCall] = {}
-        pending = sorted(used)
-        while pending:
-            index = pending.pop()
-            if index in calls:
-                continue
-            at = index * record
-            if layout == "go1.20":
-                func_id, name_off, parent_pc, start_line = struct.unpack_from(order + "B3xiii", raw, at)
-                call = InlinedCall(index, self._checked_name(name_off, addr), None, parent_pc, None, None, func_id,
-                                   start_line)
-            elif layout == "go1.12":
-                parent, func_id, file_index, line, name_off, parent_pc = struct.unpack_from(order + "hBxiiii", raw, at)
-                call = InlinedCall(index, self._checked_name(name_off, addr), parent, parent_pc,
-                                   self.file_name(entry, file_index), line, func_id)
-            else:
-                parent, file_index, line, name_off = struct.unpack_from(order + "iiii", raw, at)
-                call = InlinedCall(index, self._checked_name(name_off, addr), parent, None,
-                                   self.file_name(entry, file_index), line)
-            if call.parent is not None:
-                if call.parent >= index or call.parent < -1:
-                    raise ParseError(f"inline tree entry {index} has parent {call.parent}", addr)
-                if call.parent >= 0:
-                    pending.append(call.parent)
-            if call.parent_pc is not None and not 0 <= call.parent_pc < max(entry.size, 1):
-                raise ParseError(f"inline tree entry {index} has call site offset {call.parent_pc:#x}", addr)
-            calls[index] = call
+        # Decode each used index and its ancestors, but no more than the MAX_INLINE_DEPTH frames a chain can
+        # show: one used index must not pull in a whole MAX_INLINE_ENTRIES-long parent chain.
+        for start in sorted(used, reverse=True):
+            index, depth = start, 0
+            while index >= 0 and depth < MAX_INLINE_DEPTH:
+                depth += 1
+                known = calls.get(index)
+                if known is None:
+                    known = calls[index] = self._decode_inline_call(entry, raw, addr, index, record, layout, order)
+                if known.parent is None:
+                    break
+                index = known.parent
         return InlineTree(table, calls, layout)
+
+    def _decode_inline_call(self, entry: FuncEntry, raw: bytes, addr: int, index: int, record: int, layout: str,
+                            order: str) -> InlinedCall:
+        at = index * record
+        if layout == "go1.20":
+            func_id, name_off, parent_pc, start_line = struct.unpack_from(order + "B3xiii", raw, at)
+            call = InlinedCall(index, self._checked_name(name_off, addr), None, parent_pc, None, None, func_id,
+                               start_line)
+        elif layout == "go1.12":
+            parent, func_id, file_index, line, name_off, parent_pc = struct.unpack_from(order + "hBxiiii", raw, at)
+            call = InlinedCall(index, self._checked_name(name_off, addr), parent, parent_pc,
+                               self.file_name(entry, file_index), line, func_id)
+        else:
+            parent, file_index, line, name_off = struct.unpack_from(order + "iiii", raw, at)
+            call = InlinedCall(index, self._checked_name(name_off, addr), parent, None,
+                               self.file_name(entry, file_index), line)
+        if call.parent is not None and (call.parent >= index or call.parent < -1):
+            raise ParseError(f"inline tree entry {index} has parent {call.parent}", addr)
+        if call.parent_pc is not None and not 0 <= call.parent_pc < max(entry.size, 1):
+            raise ParseError(f"inline tree entry {index} has call site offset {call.parent_pc:#x}", addr)
+        return call
 
     def _checked_name(self, off: int, addr: int) -> str:
         name = self._func_name_at(off)
@@ -620,8 +643,10 @@ class PclnTab:
         return name
 
     def _inline_index(self, tree: InlineTree, entry: FuncEntry, pc: int) -> int:
-        value = pcvalue_at(tree.index_table, entry.pc, pc)
-        return -1 if value is None else value
+        if pc < entry.pc or not tree.index_table:
+            return -1
+        at = bisect.bisect_right(tree.ends, pc)  # pcvalue_at, without rebuilding the end list per call
+        return tree.index_table[at][1] if at < len(tree.index_table) else -1
 
     def inline_frames(self, entry: FuncEntry, pc: int) -> Tuple[str, ...]:
         """Names of the inlined functions ``pc`` belongs to, innermost first (``()`` for own code)."""
@@ -872,7 +897,8 @@ def parse_pclntab(data: Buffer, offset: int = 0, version: Union[None, str, PclnV
                   text_start: Optional[int] = None, max_funcs: int = MAX_FUNCS,
                   text_addr: Optional[Callable[[int], int]] = None, strict: bool = False, base: int = 0,
                   gofunc: Optional[int] = None, mem: Optional[MemReader] = None,
-                  big_endian: Optional[bool] = None, go_minor: Optional[int] = None) -> PclnTab:
+                  big_endian: Optional[bool] = None, go_minor: Optional[int] = None,
+                  should_cancel: Optional[Callable[[], bool]] = None) -> PclnTab:
     """Parse the table at ``data[offset]``.
 
     ``version`` (optional) must match the magic; with an unknown magic it
@@ -891,6 +917,8 @@ def parse_pclntab(data: Buffer, offset: int = 0, version: Union[None, str, PclnV
     functab pc is used) when its name and pc tables are valid, and counted in
     ``entry_mismatches``; ``strict`` rejects such entries instead.  Raises
     :class:`ParseError` if the header is invalid or no entry survives.
+    ``should_cancel`` is polled once per chunk of functab entries and stops the
+    parse with :class:`AnalysisCancelled`.
     """
     forced = PclnVersion.parse(version) if version is not None else None
     header = parse_pclntab_header(data, offset, version=forced, big_endian=big_endian)
@@ -936,6 +964,8 @@ def parse_pclntab(data: Buffer, offset: int = 0, version: Union[None, str, PclnV
     name_work = 0
     for index in range(header.nfunc):
         if index - first >= per_chunk or index == 0:
+            if index and should_cancel is not None and should_cancel():  # after each full chunk
+                raise AnalysisCancelled("pclntab parsing cancelled")
             first = index
             take = min(per_chunk, header.nfunc - first)
             values = struct.unpack_from(f"{order}{2 * take + 1}{code}", data, functab + 2 * first * fsize)
@@ -978,7 +1008,9 @@ def parse_pclntab(data: Buffer, offset: int = 0, version: Union[None, str, PclnV
         raise ParseError("pclntab has no valid function entries", offset)
     funcid_era = header.version is PclnVersion.V12 and _funcid_era([k[0][8] for k in kept], header.big_endian)
     entries: List[FuncEntry] = []
-    for fields, raw_pc, raw_end, func_off, pos, name, mismatch in kept:
+    for done, (fields, raw_pc, raw_end, func_off, pos, name, mismatch) in enumerate(kept):
+        if should_cancel is not None and done % _FUNCTAB_CHUNK == _FUNCTAB_CHUNK - 1 and should_cancel():
+            raise AnalysisCancelled("pclntab parsing cancelled")
         deferreturn = fields[3]
         if header.version is PclnVersion.V12:
             cu_offset = start_line = None

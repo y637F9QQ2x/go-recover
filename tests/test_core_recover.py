@@ -1,5 +1,6 @@
 """End-to-end recovery on synthetic Go executables in every container format and pclntab layout."""
 
+import dataclasses
 import struct
 import time
 
@@ -589,3 +590,115 @@ def test_type_candidates_from_data_and_code_references_poll_for_cancellation(mon
     stop.clear()
     found = _extra_candidates(image, tctx, md, options, roots, _Context(None, lambda: False))
     assert types["int"] in found and len(stop) == 301
+
+
+# ---------------------------------------------------------------------------- addresses wider than the pointer
+
+
+def test_32bit_pclntab_mapped_above_4gib_does_not_overflow():
+    from gofixtures import pclntab_go116plus, sample_funcs
+    from go_recover.core.moduledata import moduledata_candidates
+    tab = pclntab_go116plus(sample_funcs(), "1.20", ptrsize=4)
+    code = Region(0x401000, b"\xcc" * 0x200, executable=True)
+    # alone, and next to the 64-bit table of a host image based above 4 GiB
+    for extra in ([], [Region(0x140001000, b"\xcc" * 0x200, executable=True)]):
+        meta = analyze_image(MemoryImage([code, *extra, Region(0x140100000, bytes(16) + tab)], ptrsize=8))
+        assert meta.pclntab_address == 0x140100010 and len(meta.functions) == 4
+        assert any("firstmoduledata not found" in w for w in meta.warnings)
+    assert moduledata_candidates(bytes(64), 1 << 32, "386") == []
+    assert moduledata_candidates(bytes(64), -1, "amd64") == []
+
+
+def test_version_string_above_4gib_in_a_32bit_image_is_skipped():
+    from go_recover.core.recover import _Context, _find_build_version
+    text = bytes(16) + b"go1.20.3\0" + bytes(64)
+    image = MemoryImage([Region(0x1_0000_0000, text, writable=True)], ptrsize=4)
+    assert _find_build_version(image, _Context(None, None)) is None
+
+
+# ---------------------------------------------------------------------------- cancellable pclntab work
+
+
+def _rt0_choice(names):
+    from gofixtures import FFunc, pclntab_go116plus
+    from go_recover.core.pclntab import parse_pclntab_header
+    from go_recover.core.recover import _Choice
+    funcs = [FFunc(name, 0x401000 + 0x10 * i, 0x10, [(0x10, "/src/a.s", 1)]) for i, name in enumerate(names)]
+    blob = pclntab_go116plus(funcs, "1.20", store_text=False)
+    return _Choice(parse_pclntab_header(blob), blob, 0, 0x500000)
+
+
+def test_entry_point_calibration_is_bounded_and_cancellable():
+    from go_recover.core.recover import _Context, _calibrated_text_base
+    text = Region(0x401000, b"\xcc" * 0x40, executable=True)
+    image = MemoryImage([text, Region(0x401100, b"\xcc" * 0x10, executable=True)])
+    choice = _rt0_choice(["main.a", "_rt0_amd64_linux", "main.b"])
+    # one _rt0_ function: the base that puts every sampled function into executable memory
+    assert _calibrated_text_base(choice, image, {}, 0x401010) == (0x401000, "entry point")
+    with pytest.raises(AnalysisCancelled):
+        _calibrated_text_base(choice, image, {}, 0x401010, _Context(None, lambda: True))
+    # more distinct _rt0_ bases than the cap: ambiguous, given up without testing each one
+    many = _rt0_choice([f"_rt0_{i}" for i in range(17)])
+    wide = MemoryImage([Region(0x300000, b"\xcc" * 0x200000, executable=True)])
+    assert _calibrated_text_base(many, wide, {}, 0x401000, _Context(None, lambda: True)) is None
+
+
+def test_pclntab_parsing_polls_for_cancellation(monkeypatch):
+    from gofixtures import pclntab_go116plus, sample_funcs
+    from go_recover.core import pclntab as pclntab_module
+    from go_recover.core.pclntab import parse_pclntab
+    from go_recover.core.recover import _Context, _exec_coverage
+    blob = pclntab_go116plus(sample_funcs(), "1.20")
+    monkeypatch.setattr(pclntab_module, "_FUNCTAB_CHUNK", 2)  # poll after every entry
+    for stop_at in (1, 4):  # while unpacking the functab, and while building the entries
+        polls = []
+
+        def cancel():
+            polls.append(1)
+            return len(polls) >= stop_at
+        with pytest.raises(AnalysisCancelled):
+            parse_pclntab(blob, should_cancel=cancel)
+    assert len(parse_pclntab(blob, should_cancel=lambda: False).func_entries) == 4
+    choice = _rt0_choice(["main.a", "main.b", "main.c"])
+    image = MemoryImage([Region(0x401000, b"\xcc" * 0x40, executable=True)])
+    choice.header = dataclasses.replace(choice.header, text_start=0x401000)
+    assert _exec_coverage(image, choice) == 1.0
+    with pytest.raises(AnalysisCancelled):
+        _exec_coverage(image, choice, _Context(None, lambda: True))
+
+
+def test_load_pclntab_reports_progress_and_can_be_cancelled():
+    go = synthetic_go("elf", "1.20")
+    image = MemoryImage([Region(s.addr, s.data, writable="w" in s.flags, executable="x" in s.flags)
+                         for s in go.sections])
+    steps = []
+    tab, _md, _warnings = load_pclntab(image, progress=steps.append, should_cancel=lambda: False)
+    assert tab is not None and all(isinstance(step, str) for step in steps)
+    big = MemoryImage(list(image.regions) + [Region(0x10000000, bytes(3 << 20))])  # several search windows
+    assert load_pclntab(big, should_cancel=lambda: False)[0] is not None
+    with pytest.raises(AnalysisCancelled):
+        load_pclntab(big, should_cancel=lambda: True)
+
+
+def test_type_candidates_poll_by_claimed_work():
+    from go_recover.core.recover import _Context, _extra_candidates
+    from go_recover.core.types import TypeContext
+    from gofixtures import TypeBlob
+    blob = TypeBlob(0x460000)
+    bad = []
+    for i in range(3):  # structs that claim 60000 fields each and fail: two cross the work poll step
+        data = blob._common("Struct", 8, f"main.Bad{i}") + blob._word(0) + blob._word(0xDEAD0000)
+        bad.append(blob._place(data + blob._word(60000) + blob._word(60000), f"main.Bad{i}"))
+    tctx = TypeContext(blob.bytes(), blob.base, 0, 8, False)
+
+    class MD:
+        types, etypes, ptrsize, big_endian = blob.base, blob.base + len(blob.bytes()), 8, False
+    polls = []
+
+    def cancel():
+        polls.append(1)
+        return True
+    options = RecoverOptions(scan_types=False)
+    with pytest.raises(AnalysisCancelled):
+        _extra_candidates(MemoryImage([]), tctx, MD, options, lambda lo, hi: iter(bad), _Context(None, cancel))
+    assert len(polls) == 1

@@ -25,7 +25,7 @@ from .core.cgen import build_c_definitions
 from .core.errors import AnalysisCancelled, ParseError
 from .core.pclntab import PclnTab, parse_pclntab
 from .core.recover import GoMetadata, RecoverOptions, analyze_image, load_pclntab
-from .core.moduledata import TextMap, TextSection
+from .core.moduledata import MAX_TEXT_SECTIONS, TextMap, TextSection
 from .core.report import buildinfo_report, gomod_text, metadata_export, metadata_markdown, metadata_plaintext
 
 __all__ = ["MENU", "SETTINGS_GROUP", "AnnotateTask", "BuildInfoTask", "ExportTask", "Options", "RecoverTask",
@@ -215,19 +215,49 @@ def _session(bv) -> Optional[Dict]:
     return data if isinstance(data, dict) else None
 
 
+def _attached(bv, tab: Optional[PclnTab]) -> Optional[PclnTab]:
+    """``tab`` reading funcdata from ``bv`` (itself when its reader already reads ``bv``).
+
+    ``bv.session_data`` lives in a class-level dict that Binary Ninja clears only when the core destroys the
+    view, which never happens while something kept there references the Python view. The readers of
+    :func:`adapter.view_reader` hold ``bv`` weakly, so a table kept there may carry one; a table whose reader
+    reads another (possibly collected) view object is given a reader of ``bv``.
+    """
+    if tab is None:
+        return None
+    bound = getattr(tab.mem, "view", None)
+    if callable(bound) and bound() is bv:
+        return tab
+    return dataclasses.replace(tab, mem=adapter.view_reader(bv))
+
+
+def _store(bv, key: str, value: object) -> None:
+    data = _session(bv)
+    if data is not None:
+        try:
+            data[key] = (_layout_key(bv), value)
+        except Exception as exc:  # the session store is an optimization only
+            adapter.log("debug", f"could not cache the analysis: {exc}")
+
+
 def cached_metadata(bv) -> Optional[GoMetadata]:
     """The analysis of ``bv`` from an earlier command of this session (``None`` if absent or stale)."""
     data = _session(bv)
     entry = data.get(CACHE_KEY) if data is not None else None
     if not entry or entry[0] != _layout_key(bv):
         return None
-    return entry[1]
+    meta = entry[1]
+    tab = _attached(bv, meta.pclntab)
+    if tab is not meta.pclntab:
+        meta = dataclasses.replace(meta, pclntab=tab)
+        _store(bv, CACHE_KEY, meta)
+    return meta
 
 
 def _cache(bv, meta: GoMetadata) -> GoMetadata:
     """Keep ``meta`` for the session; its pclntab then reads funcdata from the view, not from the image copy."""
     if meta.pclntab is not None:
-        meta = dataclasses.replace(meta, pclntab=dataclasses.replace(meta.pclntab, mem=adapter.view_reader(bv)))
+        meta = dataclasses.replace(meta, pclntab=_attached(bv, meta.pclntab))
     old = cached_metadata(bv)
     if old is not None:
         # keep parts the new run did not decode (e.g. Recover Types after Recover Functions)
@@ -238,12 +268,7 @@ def _cache(bv, meta: GoMetadata) -> GoMetadata:
             meta = dataclasses.replace(meta, types=old.types, itabs=old.itabs, type_layout=old.type_layout,
                                        types_from_scan=old.types_from_scan,
                                        decoded=meta.decoded | ({"types", "itabs"} & old.decoded))
-    data = _session(bv)
-    if data is not None:
-        try:
-            data[CACHE_KEY] = (_layout_key(bv), meta)
-        except Exception as exc:  # the session store is an optimization only
-            adapter.log("debug", f"could not cache the analysis: {exc}")
+    _store(bv, CACHE_KEY, meta)
     return meta
 
 
@@ -474,6 +499,26 @@ class BuildInfoTask(_Task):
         self.completed = True
 
 
+def _stored_text_map(text: object, sections: object) -> Optional[Callable[[int], int]]:
+    """The text offset mapper of the stored ``text_sections`` rows, or ``None`` unless they are valid.
+
+    Accepted only as :func:`~.core.moduledata.parse_textsectmap` would decode them: 2 to ``MAX_TEXT_SECTIONS``
+    rows of three non-negative ints, each section ordered and none overlapping the next.
+    """
+    def plain_int(value: object) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    if not plain_int(text) or not isinstance(sections, list) or not 2 <= len(sections) <= MAX_TEXT_SECTIONS:
+        return None
+    rows = []
+    for row in sections:
+        if not isinstance(row, (list, tuple)) or len(row) != 3 or not all(plain_int(v) for v in row):
+            return None
+        rows.append(TextSection(*row))
+    if not all(r.vaddr <= r.end for r in rows) or not all(a.end <= b.vaddr for a, b in zip(rows, rows[1:])):
+        return None
+    return TextMap(text, tuple(rows)).address  # type: ignore[arg-type]
+
+
 def _stored_pclntab(bv) -> Optional[PclnTab]:
     """Re-read the pclntab where an earlier recovery found it (the stored summary, see :func:`adapter.stored_summary`).
 
@@ -488,18 +533,21 @@ def _stored_pclntab(bv) -> Optional[PclnTab]:
     segment = next((s for s in (getattr(bv, "segments", None) or []) if s.start <= addr < s.end), None)
     if segment is None:
         return None
-    data = bv.read(addr, segment.end - addr) or b""
+    # only the file-backed part of the segment, and no more than a whole image may hold (as image_from_view)
+    end = segment.end
+    data_length = getattr(segment, "data_length", None)
+    if isinstance(data_length, int) and not isinstance(data_length, bool) and data_length >= 0:
+        end = min(end, segment.start + data_length)
+    length = min(end - addr, adapter.MAX_IMAGE_BYTES)
+    if length <= 0:
+        return None
+    data = bv.read(addr, length) or b""
     text = stored.get("text_start")
-    sections = stored.get("text_sections")
-    mapper = None
-    if isinstance(text, int) and isinstance(sections, list) and len(sections) > 1:
-        try:
-            mapper = TextMap(text, tuple(TextSection(*map(int, row)) for row in sections)).address
-        except (TypeError, ValueError):
-            mapper = None
+    mapper = _stored_text_map(text, stored.get("text_sections"))
     version = stored.get("pclntab_version")
     try:
-        return parse_pclntab(bytes(data), 0, version if isinstance(version, str) else None,
+        return parse_pclntab(data if isinstance(data, bytes) else bytes(data), 0,
+                             version if isinstance(version, str) else None,
                              big_endian=adapter.view_arch(bv)[1],
                              text_start=text if isinstance(text, int) else None, text_addr=mapper,
                              base=addr, gofunc=stored.get("gofunc") if isinstance(stored.get("gofunc"), int)
@@ -517,7 +565,10 @@ def _session_pclntab(bv) -> Optional[PclnTab]:
     data = _session(bv)
     entry = data.get(PCLNTAB_KEY) if data is not None else None
     if entry and entry[0] == _layout_key(bv):
-        return entry[1]
+        tab = _attached(bv, entry[1])
+        if tab is not entry[1]:
+            _store(bv, PCLNTAB_KEY, tab)
+        return tab
     return None
 
 
@@ -526,10 +577,9 @@ def _quick_pclntab(bv) -> Optional[PclnTab]:
     tab = _session_pclntab(bv)
     if tab is not None:
         return tab
-    data = _session(bv)
     tab = _stored_pclntab(bv)
-    if tab is not None and data is not None:
-        data[PCLNTAB_KEY] = (_layout_key(bv), tab)
+    if tab is not None:
+        _store(bv, PCLNTAB_KEY, tab)
     return tab
 
 
@@ -551,14 +601,13 @@ class AnnotateTask(_Task):
         self._progress("Searching for the pclntab")
         image = adapter.image_from_view(self.bv, cancelled=self._cancelled)
         tab, md, warnings = load_pclntab(image, adapter.section_hints(self.bv), symbols=adapter.view_symbols(self.bv),
-                                         entry_point=adapter.view_entry_point(self.bv))
+                                         entry_point=adapter.view_entry_point(self.bv), progress=self._progress,
+                                         should_cancel=self._cancelled)
         for warning in warnings:
             adapter.log("warn", warning)
         if tab is not None:
-            tab = dataclasses.replace(tab, mem=adapter.view_reader(self.bv))
-            data = _session(self.bv)
-            if data is not None:
-                data[PCLNTAB_KEY] = (_layout_key(self.bv), tab)
+            tab = _attached(self.bv, tab)  # funcdata from the view, so the image copy is not kept
+            _store(self.bv, PCLNTAB_KEY, tab)
         return tab
 
     def _run(self) -> None:

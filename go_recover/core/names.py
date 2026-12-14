@@ -42,6 +42,9 @@ NORETURN_FUNCTIONS = frozenset((
     "runtime.panicunsafestringlen", "runtime.panicunsafestringnilptr", "runtime.panicSliceConvert",
     "runtime.badmorestackg0", "runtime.badmorestackgsignal",
     "runtime.badctxt", "runtime.unreachableMethod", "runtime.panicnilmap", "os.Exit", "syscall.Exit",
+    # Go 1.2-1.12 bounds-check panics (lower case), the Go 1.7-1.8 type assertion panic, make([]T) panics
+    "runtime.panicindex", "runtime.panicslice", "runtime.panicdottype", "runtime.panicmakeslicelen",
+    "runtime.panicmakeslicecap",
 ))
 _NORETURN_FAMILIES = re.compile(r"^runtime\.(?:goPanic|panic)(?:Index|Slice|Extend)\w*$")
 C_KEYWORDS = frozenset((

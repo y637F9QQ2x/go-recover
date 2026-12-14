@@ -170,3 +170,11 @@ def test_sanitize_symbol_looks_only_at_the_characters_that_can_reach_the_result(
         max_len = rng.choice((-2, 0, 1, 2, 3, 4, 7, 12, 39, 40, 41, 200))
         assert sanitize_symbol(name, max_len) == reference(name, max_len), (name, max_len)
     assert sanitize_symbol("\x01" * (1 << 20), 8) == reference("\x01" * 8, 8)  # not walked whole
+
+
+def test_legacy_bounds_check_and_makeslice_panics_are_noreturn():
+    from go_recover.core.names import is_noreturn
+    for name in ("runtime.panicindex", "runtime.panicslice", "runtime.panicdottype", "runtime.panicmakeslicelen",
+                 "runtime.panicmakeslicecap"):
+        assert is_noreturn(name), name
+    assert not is_noreturn("runtime.panicindexer")  # exact names, not a lower-case family

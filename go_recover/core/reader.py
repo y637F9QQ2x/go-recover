@@ -13,7 +13,7 @@ from typing import Callable, Dict, Iterator, Optional, Tuple, Union
 
 from .errors import ParseError
 
-__all__ = ["Buffer", "ByteReader", "FIND_WINDOW", "MAX_CSTRING", "find_all"]
+__all__ = ["Buffer", "ByteReader", "FIND_CHECK_HITS", "FIND_WINDOW", "MAX_CSTRING", "find_all"]
 
 Buffer = Union[bytes, bytearray, memoryview]
 
@@ -22,6 +22,8 @@ MAX_CSTRING = 1 << 16
 #: Start positions one ``bytes.find`` call of :func:`find_all` covers.  A single search over a whole region
 #: holds the GIL for the whole call, so large buffers are searched in windows instead.
 FIND_WINDOW = 1 << 20
+#: :func:`find_all` also calls ``check`` after this many matches (a buffer can be dense with matches).
+FIND_CHECK_HITS = 1 << 12
 
 
 def find_all(data: Buffer, needle: bytes, start: int = 0, end: Optional[int] = None, *, window: int = FIND_WINDOW,
@@ -31,17 +33,22 @@ def find_all(data: Buffer, needle: bytes, start: int = 0, end: Optional[int] = N
     The same positions as a loop of ``data.find(needle, pos + 1)``, but each
     search covers at most ``window`` start positions (and sees the
     ``len(needle) - 1`` bytes past them, so a match that starts in a window
-    is found whole).  ``check`` is called between windows without a match;
-    it may raise to stop the search (for example on cancellation).
+    is found whole).  ``check`` is called between windows without a match and
+    after every :data:`FIND_CHECK_HITS` matches; it may raise to stop the
+    search (for example on cancellation).
     """
     if not needle or window < 1:
         return
     size = len(data) if end is None else min(end, len(data))
     span = len(needle) - 1
     pos = max(start, 0)
+    hits = 0
     while pos + span < size:
         hit = data.find(needle, pos, min(size, pos + window + span))  # type: ignore[union-attr]
         if hit >= 0:
+            hits += 1
+            if check is not None and hits % FIND_CHECK_HITS == 0:
+                check()
             yield hit
             pos = hit + 1
             continue

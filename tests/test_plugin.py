@@ -805,3 +805,97 @@ def test_store_summary_keeps_the_old_entry_when_storing_fails(monkeypatch):
     assert adapter.store_summary(bv, {"format": 1, "functions": 5}) is True
     assert bv._metadata["go_recover.state"]["functions"] == 5 and adapter.stored_summary(bv)["functions"] == 5
     assert any("could not remove the old metadata entry" in t for _l, t, _g in bn.LOG)
+
+
+# ---------------------------------------------------------------------------- session store and stored metadata
+
+
+def test_session_cache_does_not_keep_the_view_alive():
+    import gc
+    import weakref
+    go = synthetic_go("elf", "1.20")
+    first = view_from_synthetic(go)
+    plugin.recover_all(first)
+    # Binary Ninja keeps session_data in a class-level dict until the core destroys the view, which needs the
+    # Python view object to go away first: nothing stored there may reference it
+    store = first.session_data
+    assert plugin.cached_metadata(first).pclntab.mem.view() is first
+    stale = store[plugin.CACHE_KEY][1].pclntab.mem
+    ref = weakref.ref(first)
+    bn.REPORTS.clear()  # the fake's record of shown reports names the view
+    del first
+    gc.collect()
+    assert ref() is None and stale(go.funcs[0].entry, 4) is None
+    # another Python object of the same view gets a reader of its own, kept for the session
+    second = view_from_synthetic(go)
+    second._session = store
+    meta = plugin.cached_metadata(second)
+    assert meta.pclntab.mem.view() is second and plugin.cached_metadata(second) is meta
+    assert meta.pclntab.mem(go.funcs[0].entry, 4) is not None
+    store[plugin.PCLNTAB_KEY] = (plugin._layout_key(second), dataclasses.replace(meta.pclntab, mem=stale))
+    del store[plugin.CACHE_KEY]
+    tab = plugin._session_pclntab(second)
+    assert tab.mem.view() is second and plugin._session_pclntab(second) is tab
+
+
+def test_view_reader_of_an_object_without_weak_references():
+    class Plain:
+        __slots__ = ()
+
+        def read(self, addr, size):
+            return b"\x01" * size
+    reader = adapter.view_reader(Plain())
+    assert reader(0, 2) == b"\x01\x01" and isinstance(reader.view(), Plain)
+
+
+def test_stored_pclntab_reads_only_the_file_backed_bytes():
+    go = synthetic_go("elf", "1.20")
+    first = view_from_synthetic(go)
+    plugin.recover_all(first)
+    second = view_from_synthetic(go)
+    second._metadata = dict(first._metadata)
+    addr = plugin.cached_metadata(first).pclntab_address
+    segment = next(s for s in second._segments if s.start <= addr < s.end)
+    size = segment.end - segment.start
+    second._segments = [bn.Segment(s.start, 1 << 40, s.flags, data_length=size) if s is segment else s
+                        for s in second._segments]
+    reads = len(second.reads)
+    tab = plugin._stored_pclntab(second)
+    assert tab is not None and len(tab.func_entries) == len(go.funcs)
+    assert max(n for _a, n in second.reads[reads:]) <= size  # not up to the 1 TiB segment end
+    second._segments = [bn.Segment(s.start, s.end - s.start, s.flags, data_length=0) if s.start == segment.start
+                        else s for s in second._segments]
+    assert plugin._stored_pclntab(second) is None  # nothing of it is file-backed
+
+
+def test_stored_text_sections_are_validated():
+    rows = [[0, 0x100, 0x401000], [0x100, 0x200, 0x402000]]
+    mapper = plugin._stored_text_map(0x401000, rows)
+    assert mapper is not None and mapper(0x180) == 0x402080
+    bad = [
+        (0x401000, rows[:1]),                                    # one section needs no mapper
+        (0x401000, [[0, 0x100, 0x401000]] * 300),                # more than MAX_TEXT_SECTIONS
+        (0x401000, [rows[1], rows[0]]),                          # out of order
+        (0x401000, [[0, 0x180, 0x401000], rows[1]]),             # overlapping
+        (0x401000, [[0x100, 0x80, 0], rows[1]]),                 # a section that ends before it starts
+        (0x401000, [[0, True, 0x401000], rows[1]]),              # not ints
+        (0x401000, [["0", "256", "4198400"], rows[1]]),
+        (0x401000, [[0, 0x100], rows[1]]),                       # not three words
+        (0x401000, [[-1, 0x100, 0], rows[1]]),                   # negative
+        (True, rows), (None, rows), (0x401000, {"a": 1}), (0x401000, "rows"),
+    ]
+    for text, sections in bad:
+        assert plugin._stored_text_map(text, sections) is None, sections
+
+
+def test_annotate_search_passes_cancellation_and_progress(view, monkeypatch):
+    seen = {}
+    real = plugin.load_pclntab
+
+    def spy(*args, **kwargs):
+        seen.update(kwargs)
+        return real(*args, **kwargs)
+    monkeypatch.setattr(plugin, "load_pclntab", spy)
+    task = plugin.AnnotateTask(view, None)
+    task.run()
+    assert seen["should_cancel"] == task._cancelled and seen["progress"] == task._progress

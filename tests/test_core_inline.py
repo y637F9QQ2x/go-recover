@@ -234,3 +234,54 @@ def test_decode_errors_in_the_inline_index_table_are_tolerated():
     assert tab.entry_position(entry) == ("/src/main.go", 10)
     with pytest.raises(ParseError):
         tab.pcdata_table(entry, 2)
+
+
+def _deep_chain_table(depth):
+    """``main.f`` uses inline index ``depth - 1`` only; every go1.12 record names the one before it as parent."""
+    funcs = _funcs("1.18")
+    funcs[0].pcdata = [[], [], [(0x10, -1), (0x20, depth - 1), (0x30, -1)]]
+    blob = pclntab_fixture("1.18", funcs, extra_names=["strings.Index"], gofunc=GOFUNC, text_start=TEXT,
+                           funcid_era=True)
+    name = name_offset(blob, "strings.Index", "1.18")
+    records = inline_records("go1.12", [{"name": name, "parent": i - 1, "parent_pc": 8, "file": 0, "line": i}
+                                        for i in range(depth)])
+    return parse_pclntab(blob, 0, text_start=TEXT, gofunc=GOFUNC,
+                         mem=lambda a, n: records[:n] if a == GOFUNC and n <= len(records) else None)
+
+
+def test_one_used_index_decodes_at_most_the_visible_chain():
+    from go_recover.core.pclntab import MAX_INLINE_DEPTH
+    tab = _deep_chain_table(MAX_INLINE_ENTRIES)
+    entry = tab.find(TEXT)
+    tree = tab.inline_tree(entry)
+    # only the frames a chain can show are decoded, not the whole 16384-entry parent chain
+    assert tree is not None and len(tree.calls) == MAX_INLINE_DEPTH
+    assert tab.inline_frames(entry, TEXT + 0x10) == ("strings.Index",) * MAX_INLINE_DEPTH
+    short = _deep_chain_table(3)
+    assert len(short.inline_tree(short.find(TEXT)).calls) == 3
+
+
+def test_inline_trees_are_not_retained_per_function_forever():
+    tab = _deep_chain_table(MAX_INLINE_ENTRIES)
+    entry = tab.find(TEXT)
+    for delta in range(2000):  # distinct (func_pos, pc) keys sharing one funcdata record array
+        moved = dataclasses.replace(entry, pc=entry.pc + delta * 0x100, end=entry.end + delta * 0x100)
+        assert tab.inline_tree(moved) is not None
+    assert len(tab._cache.get("inline-trees", {})) <= 256 and len(tab._cache) < 300
+    assert tab.inline_tree(entry) is tab.inline_tree(entry)  # still cached while recently used
+
+
+def test_inline_index_lookups_do_not_rebuild_the_index_table(monkeypatch):
+    import go_recover.core.pclntab as pclntab_module
+    tab, _funcs_, _blob = _table("1.20", nested=True)
+    entry = tab.find(TEXT)
+    expected = tab.source_ranges(entry)
+    calls = []
+    real = pclntab_module.pcvalue_at
+    monkeypatch.setattr(pclntab_module, "pcvalue_at", lambda *a: calls.append(a) or real(*a))
+    fresh = dataclasses.replace(tab, _cache={})
+    assert fresh.source_ranges(entry) == expected and calls == []
+    assert any(r.inlined for r in expected)
+    tree = fresh.inline_tree(entry)
+    assert tree.ends == tuple(end for end, _v in tree.index_table)
+    assert fresh._inline_index(tree, entry, TEXT - 1) == -1 and fresh._inline_index(tree, entry, TEXT + 0x100) == -1

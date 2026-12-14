@@ -148,6 +148,8 @@ NAME_CHAR_BUDGET = 1 << 27
 NAME_CACHE_CHARS = 1 << 22
 #: Cancellation is polled whenever the decoded member count (fields, methods, parameters) crosses a multiple of this.
 _WORK_POLL = 1 << 16
+#: Cancellation is also polled after this many descriptors failed to parse (a failure can cost a full decode).
+_FAILURE_POLL = 64
 #: Field types :func:`detect_type_layout` examines at most while voting on the field offset encoding.
 _MAX_VOTE_FIELDS = 1 << 18
 #: Words :func:`pointers_into` unpacks per ``struct.unpack_from`` call (one call over a whole region holds the GIL).
@@ -155,8 +157,9 @@ POINTER_SCAN_WINDOW = 1 << 17
 _ALIGNMENTS = frozenset(1 << i for i in range(9))
 _UNCOMMON_SIZE = 16
 _UNCOMMON_SIZE_17 = 8
-#: tflag bits defined by any release (Uncommon, ExtraStar, Named, RegularMemory, GCMaskOnDemand).
-_TFLAG_KNOWN = 0x1F
+#: tflag bits defined by any release (Uncommon, ExtraStar, Named, RegularMemory, GCMaskOnDemand and, since
+#: Go 1.26, DirectIface).
+_TFLAG_KNOWN = 0x3F
 _METHOD_SIZE = 16
 _IMETHOD_SIZE = 8
 
@@ -745,6 +748,34 @@ def _referenced_chars(parsed: GoType) -> int:
             + sum(len(m.name) for m in parsed.imethods) + sum(len(m.name) for m in parsed.methods))
 
 
+def _claimed_members(ctx: TypeContext, addr: int) -> int:
+    """Members (fields, interface methods, parameters, methods) the descriptor at ``addr`` claims, read from its
+    counts without decoding them: the work a parse of it that fails part-way may already have done."""
+    p, r = ctx.ptrsize, ctx.reader
+    claimed = 0
+    try:
+        offset = ctx.offset_of(addr, header_size(p))
+        tflag, kind_value = r.u8(offset + 2 * p + 4), r.u8(offset + 2 * p + 7) & KIND_MASK
+        if not Kind.Bool <= kind_value <= Kind.UnsafePointer:
+            return 0
+        kind = Kind(kind_value)
+        k = offset + header_size(p)
+        if kind in (Kind.Struct, Kind.Interface):
+            claimed = min(r.ptr(k + 2 * p), MAX_FIELDS)
+        elif kind == Kind.Func:
+            claimed = r.u16(k) + (r.u16(k + 2) & 0x7FFF)
+        if tflag & TFLAG_UNCOMMON:
+            mcounts = [0]
+            for swiss, hasher in ctx.layout.map_layouts():
+                at = offset + uncommon_offset(kind, p, swiss, hasher, map_strides=ctx.layout.map_strides)
+                if 0 <= at and at + 6 <= len(ctx.data):
+                    mcounts.append(r.u16(at + 4))  # mcount sits at +4 in both uncommon layouts
+            claimed += max(mcounts)
+    except ParseError:
+        pass
+    return claimed
+
+
 def _crossed(before: int, after: int) -> bool:
     """True when the work count passed a multiple of :data:`_WORK_POLL` (time to poll for cancellation)."""
     return before // _WORK_POLL != after // _WORK_POLL
@@ -777,7 +808,7 @@ def collect_types(ctx: TypeContext, roots: Iterable[int], *, max_types: int = MA
     types: Dict[int, GoType] = {}
     errors: Dict[int, str] = {}
     truncated = capped = names_capped = False
-    steps = work = chars = 0
+    steps = work = chars = failures = 0
     while queue:
         if len(types) >= max_types:
             truncated = True
@@ -791,6 +822,16 @@ def collect_types(ctx: TypeContext, roots: Iterable[int], *, max_types: int = MA
         except ParseError as exc:
             if len(errors) < MAX_ERRORS:
                 errors[addr] = str(exc)
+            # a descriptor can decode 65535 members before failing on the last: charge what it claims
+            failures += 1
+            before = work
+            work += 1 + _claimed_members(ctx, addr)
+            poll = failures % _FAILURE_POLL == 0 or _crossed(before, work)
+            if should_cancel is not None and poll and should_cancel():
+                raise AnalysisCancelled("type recovery cancelled")
+            if work > budget:
+                capped = True
+                break
             continue
         types[addr] = parsed
         before = work
@@ -1026,19 +1067,24 @@ def _fields_fit(ctx: TypeContext, parsed: GoType) -> bool:
     return all(item.offset + size <= bound for item, size, bound in zip(parsed.fields, sizes, bounds))
 
 
-def _field_votes(ctx: TypeContext, addrs: Sequence[int], max_fields: int = _MAX_VOTE_FIELDS) -> Tuple[int, int]:
-    """Votes for plain and shifted field offsets; stops once ``max_fields`` field types have been examined."""
+def _field_votes(ctx: TypeContext, addrs: Sequence[int], max_fields: int = _MAX_VOTE_FIELDS,
+                 should_cancel: Optional[Callable[[], bool]] = None) -> Tuple[int, int]:
+    """Votes for plain and shifted field offsets; stops once ``max_fields`` field types have been examined
+    (fields a failed parse claims count too).  ``should_cancel`` is polled per sample."""
     plain = shifted = 0
     examined = 0
     for addr in addrs:
         if examined >= max_fields:
             break
+        if should_cancel is not None and should_cancel():
+            raise AnalysisCancelled("type layout detection cancelled")
         fits = []
         for shift in (False, True):
             probe = ctx.with_layout(ctx.layout.replace(shifted_field_offsets=shift))
             try:
                 parsed = parse_type_at(probe, addr)
             except ParseError:
+                examined += _claimed_members(probe, addr)
                 fits.append(False)
                 continue
             examined += len(parsed.fields)
@@ -1051,8 +1097,12 @@ def _field_votes(ctx: TypeContext, addrs: Sequence[int], max_fields: int = _MAX_
 
 
 def detect_type_layout(ctx: TypeContext, sample: Sequence[int], *, name_encoding_known: bool = False,
-                       field_encoding_known: bool = False, max_samples: int = 256) -> TypeLayout:
-    """Refine ``ctx.layout`` by voting over ``sample`` descriptors (ties keep the current choice)."""
+                       field_encoding_known: bool = False, max_samples: int = 256,
+                       should_cancel: Optional[Callable[[], bool]] = None) -> TypeLayout:
+    """Refine ``ctx.layout`` by voting over ``sample`` descriptors (ties keep the current choice).
+
+    ``should_cancel`` is polled per sampled descriptor and may stop the vote with :class:`AnalysisCancelled`.
+    """
     sample = list(sample[:max_samples])
     layout = ctx.layout
     if not name_encoding_known:
@@ -1063,6 +1113,8 @@ def detect_type_layout(ctx: TypeContext, sample: Sequence[int], *, name_encoding
         structs: List[int] = []
         probe = ctx.with_layout(layout)
         for addr in sample:
+            if should_cancel is not None and should_cancel():
+                raise AnalysisCancelled("type layout detection cancelled")
             candidates = [addr]
             if _kind_at(probe, addr) in (Kind.Pointer, Kind.Slice, Kind.Array, Kind.Chan, Kind.Map):
                 try:
@@ -1072,13 +1124,14 @@ def detect_type_layout(ctx: TypeContext, sample: Sequence[int], *, name_encoding
             for candidate in candidates:
                 if candidate and candidate not in structs and _kind_at(probe, candidate) == Kind.Struct:
                     structs.append(candidate)
-        plain, shifted = _field_votes(probe, structs[:max_samples])
+        plain, shifted = _field_votes(probe, structs[:max_samples], should_cancel=should_cancel)
         if plain != shifted:
             layout = layout.replace(shifted_field_offsets=shifted > plain)
     return layout
 
 
-def detect_map_layout(ctx: TypeContext, sample: Iterable[int], *, max_samples: int = 256) -> TypeLayout:
+def detect_map_layout(ctx: TypeContext, sample: Iterable[int], *, max_samples: int = 256,
+                      should_cancel: Optional[Callable[[], bool]] = None) -> TypeLayout:
     """Settle ``ctx.layout``'s open map layout choices by voting over the named maps with methods in ``sample``.
 
     A layout gets a vote when the uncommon data at its offset decodes with a
@@ -1103,6 +1156,8 @@ def detect_map_layout(ctx: TypeContext, sample: Iterable[int], *, max_samples: i
         if not tflag & TFLAG_UNCOMMON:
             continue
         seen += 1
+        if should_cancel is not None and should_cancel():
+            raise AnalysisCancelled("type layout detection cancelled")
         fits = []
         for swiss, hasher in choices:
             try:

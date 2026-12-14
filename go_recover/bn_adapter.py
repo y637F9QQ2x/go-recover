@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bisect
+import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
@@ -153,10 +154,25 @@ def image_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES, *, cancelled: Cancelle
 
 
 def view_reader(bv) -> Callable[[int, int], Optional[bytes]]:
-    """``(addr, size) -> bytes or None`` reading ``bv`` (for funcdata outside the pclntab)."""
+    """``(addr, size) -> bytes or None`` reading ``bv`` (for funcdata outside the pclntab).
+
+    The reader holds ``bv`` weakly (its ``view`` attribute returns it, or ``None`` once it is gone): readers are
+    kept in ``bv.session_data``, a class-level dict Binary Ninja clears only when the core destroys the view,
+    and a strong reference there would keep the view, its analysis and the cached metadata alive forever.
+    """
+    try:
+        view = weakref.ref(bv)
+    except TypeError:  # not weakly referenceable (never a real BinaryView)
+        def view():
+            return bv
+
     def read(addr: int, size: int) -> Optional[bytes]:
-        data = bv.read(addr, size)
+        target = view()
+        if target is None:
+            return None
+        data = target.read(addr, size)
         return bytes(data) if data is not None and len(data) == size else None
+    read.view = view  # type: ignore[attr-defined]
     return read
 
 

@@ -892,3 +892,90 @@ def test_shared_member_names_stop_at_the_name_budget(monkeypatch):
     everything = sweep_types(ctx, max_name_chars=1 << 30)
     few = sweep_types(ctx)
     assert set(addrs) <= set(everything) and few == everything[:len(few)] and len(few) < len(everything)
+
+
+# ---------------------------------------------------------------------------- failed parses still cost work
+
+
+def _failing_structs(count, fields=60000, *, base=BASE, uncommon_methods=0):
+    """Struct descriptors that claim ``fields`` fields in an array outside the data (each parse fails)."""
+    blob = TypeBlob(base)
+    roots = []
+    for i in range(count):
+        tflag = 1 if uncommon_methods else 0
+        data = blob._common("Struct", 8, f"main.Bad{i}", tflag=tflag) + blob._word(0) + blob._word(0xDEAD0000)
+        data += blob._word(fields) + blob._word(fields)
+        if uncommon_methods:
+            data += struct.pack("<iHHI", 0, uncommon_methods, 0, 16) + bytes(4)
+        roots.append(blob._place(data, f"main.Bad{i}"))
+    return blob, roots
+
+
+def test_failed_descriptors_are_charged_against_the_member_budget():
+    blob, roots = _failing_structs(100)
+    found = collect_types(_ctx(blob), roots, max_members=1_000_000)
+    assert not found.types and found.members_capped and found.members > 1_000_000
+    assert len(found.errors) < 100  # stopped early instead of trying every failing descriptor
+    # without a budget problem, every failure is still recorded
+    assert len(collect_types(_ctx(blob), roots[:3], max_members=1 << 30).errors) == 3
+
+
+def test_failed_descriptors_poll_for_cancellation():
+    blob, roots = _failing_structs(100, fields=0)  # cheap failures: polled at least every 64 of them
+    polls = []
+
+    def cancel():
+        polls.append(1)
+        return True
+    with pytest.raises(AnalysisCancelled):
+        collect_types(_ctx(blob), [r + 1 for r in roots], should_cancel=cancel)  # misaligned: no header
+    assert polls
+    blob, roots = _failing_structs(4)  # expensive ones: polled as their claimed work crosses the poll step
+    with pytest.raises(AnalysisCancelled):
+        collect_types(_ctx(blob), roots, should_cancel=lambda: True)
+
+
+def test_claimed_members_of_unreadable_descriptors():
+    from go_recover.core.types import _claimed_members
+    blob, roots = _failing_structs(1, fields=7, uncommon_methods=5)
+    ctx = _ctx(blob)
+    assert _claimed_members(ctx, roots[0]) == 12
+    assert _claimed_members(ctx, BASE - 0x100) == 0  # outside the data
+    func = blob._place(blob._common("Func", 8, "func()") + struct.pack("<HH", 3, 0x8002) + bytes(4), "f")
+    assert _claimed_members(_ctx(blob), func) == 5
+    bad_kind = blob._place(blob._common("Int", 8, "main.K")[:-12] + bytes(12), "k")
+    assert _claimed_members(_ctx(blob), bad_kind) == 0
+
+
+def test_layout_vote_counts_failed_fields_and_can_be_cancelled():
+    from go_recover.core.types import _field_votes, detect_map_layout
+    blob, roots = _failing_structs(40)
+    ctx = _ctx(blob)
+    polls = []
+
+    def count():
+        polls.append(1)
+        return False
+    assert _field_votes(ctx, roots, max_fields=1 << 18, should_cancel=count) == (0, 0)
+    assert len(polls) <= 3  # 2 x 60000 claimed fields per sample exhaust the vote budget after 3 samples
+    with pytest.raises(AnalysisCancelled):
+        detect_type_layout(ctx, roots, should_cancel=lambda: True)
+    maps_blob = TypeBlob(BASE)
+    key = maps_blob.basic("String", 16, "string")
+    maps = [maps_blob.map(key, key, f"main.M{i}", named=True, methods=[("Get", -1, 0x10, 0x20)], pkgpath="main")
+            for i in range(3)]
+    open_maps = _ctx(maps_blob, TypeLayout(swiss_maps=None, map_hasher=None))
+    with pytest.raises(AnalysisCancelled):
+        detect_map_layout(open_maps, maps, should_cancel=lambda: True)
+    assert detect_map_layout(open_maps, maps, should_cancel=lambda: False).swiss_maps is True
+
+
+def test_go126_direct_iface_tflag_is_a_known_bit():
+    from go_recover.core.types import valid_descriptor
+    blob = TypeBlob(BASE)
+    elem = blob.basic("Int", 8, "int")
+    direct = blob._place(blob._common("Pointer", 8, "*int", tflag=0x20, ptrdata=8) + blob._word(elem), "*int")
+    unknown = blob._place(blob._common("Pointer", 8, "*int", tflag=0x40, ptrdata=8) + blob._word(elem), "*x")
+    ctx = _ctx(blob)
+    assert valid_descriptor(ctx, direct) is not None
+    assert valid_descriptor(ctx, unknown) is None

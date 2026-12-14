@@ -108,3 +108,16 @@ def test_find_all_checks_between_windows():
     with pytest.raises(AnalysisCancelled):
         list(find_all(data, b"needle", window=10, check=cancel))
     assert list(find_all(b"needle", b"needle", window=10, check=cancel)) == [0]  # one window: no check
+
+
+def test_find_all_checks_while_matches_are_dense():
+    from go_recover.core.reader import FIND_CHECK_HITS, find_all
+    calls = []
+    data = b"\x01" * (3 * FIND_CHECK_HITS)  # one window, a match at every position
+    assert len(list(find_all(data, b"\x01", check=lambda: calls.append(1)))) == len(data)
+    assert len(calls) == 3
+
+    def stop():
+        raise RuntimeError("cancelled")
+    with pytest.raises(RuntimeError):
+        list(find_all(data, b"\x01", check=stop))

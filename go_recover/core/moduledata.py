@@ -424,6 +424,8 @@ def moduledata_candidates(data: Buffer, pclntab_addr: int, arch: Union[None, str
     target = resolve_arch(arch)
     if header is not None and version is None:
         version = header.version
+    if pclntab_addr < 0 or pclntab_addr >> (8 * target.ptrsize):
+        return []  # no pointer of this size can hold the address (a 32-bit table mapped above 4 GiB)
     layouts = candidate_layouts(version, go_version)
     needle = target.pack_ptr(pclntab_addr)
     found: List[Tuple[int, ModuleData]] = []

@@ -44,6 +44,7 @@ from .pclntab import PclnHeader, PclnTab, PclnVersion, iter_pclntab_candidates, 
 from .types import (MAX_TYPES, NAME_CHAR_BUDGET, GoItab, GoType, Kind, TypeContext, TypeLayout, collect_types,
                     detect_map_layout, detect_type_layout, member_budget, parse_itab, parse_typelinks, pointers_into,
                     sweep_types, valid_descriptor, walk_itabs, walk_types)
+from .types import _claimed_members, _crossed
 
 __all__ = [
     "PARTS",
@@ -73,6 +74,8 @@ MAX_SECTION_HINTS = 16
 MAX_ITAB_SLOTS = 1 << 22
 #: Type descriptor candidates from data pointers or code references between two cancellation checks.
 _CANDIDATE_STEP = 256
+#: Distinct text bases the ``_rt0_`` functions of a table may suggest before the entry point calibration gives up.
+_MAX_RT0_BASES = 16
 #: Warnings one analysis keeps; further ones are only counted (a crafted file can produce one per candidate).
 MAX_WARNINGS = 256
 #: Build info header candidates between two cancellation checks.
@@ -375,6 +378,8 @@ def _find_build_version(image: MemoryImage, ctx: _Context) -> Optional[Tuple[str
                 return None
             ctx.step("Searching for the Go version string")
             addr = region.start + match.start()
+            if addr >> (8 * image.ptrsize):
+                continue  # not representable as a pointer of this image, so nothing can reference it
             needle = image.pack_ptr(addr)
             for hit in image.find(needle, align=image.ptrsize, regions=headers, max_hits=64, check=ctx.check):
                 try:
@@ -425,7 +430,7 @@ def _magic_candidates(image: MemoryImage, ctx: _Context) -> List[_Choice]:
     return found
 
 
-def _exec_coverage(image: MemoryImage, choice: _Choice) -> float:
+def _exec_coverage(image: MemoryImage, choice: _Choice, ctx: Optional[_Context] = None) -> float:
     """Share of sampled functab pcs that lie in executable memory (0 when unknown)."""
     header = choice.header
     if not any(r.executable for r in image.regions) or header.nfunc == 0:
@@ -437,7 +442,8 @@ def _exec_coverage(image: MemoryImage, choice: _Choice) -> float:
             return 0.0
     try:
         tab = parse_pclntab(choice.data, choice.offset, version=header.version, big_endian=header.big_endian,
-                            text_start=base, max_funcs=header.nfunc)
+                            text_start=base, max_funcs=header.nfunc,
+                            should_cancel=ctx.should_cancel if ctx is not None else None)
     except ParseError:
         return 0.0
     entries = tab.func_entries
@@ -470,7 +476,7 @@ def _select_pclntab(image: MemoryImage, hints: Sequence[SectionHint], go_version
     for choice in candidates:
         choice.md = _find_moduledata(image, choice.addr, choice.header, go_version, ctx)
         choice.md_known = True
-        coverage = _exec_coverage(image, choice)
+        coverage = _exec_coverage(image, choice, ctx)
         ranked.append(((choice.md is not None, coverage >= 0.9, coverage, choice.header.nfunc), choice))
     ranked.sort(key=lambda item: item[0], reverse=True)
     best = ranked[0][1]
@@ -604,14 +610,17 @@ def _exec_ranges(image: MemoryImage) -> List[Tuple[int, int]]:
 
 
 def _calibrated_text_base(choice: _Choice, image: MemoryImage, symbols: Mapping[str, int],
-                          entry_point: Optional[int]) -> Optional[Tuple[int, str]]:
-    """A text base for a 1.18+ table from known symbol addresses or the entry point."""
+                          entry_point: Optional[int], ctx: Optional[_Context] = None) -> Optional[Tuple[int, str]]:
+    """A text base for a 1.18+ table from known symbol addresses or the entry point.
+
+    At most :data:`_MAX_RT0_BASES` distinct entry point bases are tried (more is ambiguous anyway).
+    """
     if "runtime.text" in symbols:
         return symbols["runtime.text"], "runtime.text symbol"
     header = choice.header
     try:
         raw = parse_pclntab(choice.data, choice.offset, version=header.version, big_endian=header.big_endian,
-                            text_start=0)
+                            text_start=0, should_cancel=ctx.should_cancel if ctx is not None else None)
     except ParseError:
         return None
     offsets = {e.name: e.pc for e in raw.func_entries}
@@ -624,12 +633,27 @@ def _calibrated_text_base(choice: _Choice, image: MemoryImage, symbols: Mapping[
     if entry_point is None or not exec_ranges:
         return None
     sample = raw.func_entries[::max(1, len(raw.func_entries) // _COVERAGE_SAMPLES)]
+    candidates = {entry_point - off for name, off in offsets.items()
+                  if name.startswith("_rt0_") and entry_point >= off}
+    if len(candidates) > _MAX_RT0_BASES:
+        return None
+    merged: List[Tuple[int, int]] = []
+    for lo, hi in sorted(exec_ranges):
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    starts = [lo for lo, _hi in merged]
+
+    def executable(addr: int) -> bool:
+        at = bisect.bisect_right(starts, addr) - 1
+        return at >= 0 and addr < merged[at][1]
     bases = set()
-    for name, off in offsets.items():
-        if name.startswith("_rt0_") and entry_point >= off:
-            base = entry_point - off
-            if all(any(lo <= base + e.pc < hi for lo, hi in exec_ranges) for e in sample):
-                bases.add(base)
+    for base in sorted(candidates):
+        if ctx is not None:
+            ctx.check()
+        if all(executable(base + e.pc) for e in sample):
+            bases.add(base)
     if len(bases) == 1:
         return bases.pop(), "entry point"
     return None
@@ -647,7 +671,7 @@ def _text_base(choice: _Choice, md: Optional[ModuleData], hints: Sequence[Sectio
         return md.text, "moduledata"
     if header.text_start:
         return header.text_start, "pclntab header"
-    calibrated = _calibrated_text_base(choice, image, symbols, entry_point)
+    calibrated = _calibrated_text_base(choice, image, symbols, entry_point, ctx)
     if calibrated is not None:
         ctx.warn(f"moduledata not found; the text base {calibrated[0]:#x} was calibrated from the "
                  f"{calibrated[1]}")
@@ -662,13 +686,14 @@ def _text_base(choice: _Choice, md: Optional[ModuleData], hints: Sequence[Sectio
 
 
 def _parse_table(choice: _Choice, text_start: Optional[int], text_map: Optional[TextMap], md: Optional[ModuleData],
-                 image: MemoryImage, go_minor: Optional[int]) -> PclnTab:
+                 image: MemoryImage, go_minor: Optional[int], ctx: Optional[_Context] = None) -> PclnTab:
     header = choice.header
     mapper = text_map.address if text_map is not None and text_map.split else None
     data, offset = _table_bytes(choice, md)
     return parse_pclntab(data, offset, version=header.version, big_endian=header.big_endian,
                          text_start=text_start, text_addr=mapper, base=choice.addr - offset,
-                         gofunc=md.gofunc if md is not None else None, mem=image.try_read, go_minor=go_minor)
+                         gofunc=md.gofunc if md is not None else None, mem=image.try_read, go_minor=go_minor,
+                         should_cancel=ctx.should_cancel if ctx is not None else None)
 
 
 def _table_bytes(choice: _Choice, md: Optional[ModuleData]) -> Tuple[bytes, int]:
@@ -732,7 +757,15 @@ def _extra_candidates(image: MemoryImage, tctx: TypeContext, md: ModuleData, opt
     """Type descriptors not reachable from typelinks/itabs: region sweep, data pointers, caller roots."""
     found: Set[int] = set(sweep_types(tctx, max_types=options.max_types, should_cancel=ctx.should_cancel))
     lo, hi = md.types, md.etypes
-    checked = 0
+    checked = work = 0
+
+    def costly(addr: int) -> None:
+        """Poll also by claimed work: a candidate can decode 65535 members before it fails."""
+        nonlocal work
+        before = work
+        work += 1 + _claimed_members(tctx, addr)
+        if _crossed(before, work):
+            ctx.check()
     for region in image.regions:
         if region.executable:
             continue
@@ -748,8 +781,10 @@ def _extra_candidates(image: MemoryImage, tctx: TypeContext, md: ModuleData, opt
                 checked += 1
                 if checked % _CANDIDATE_STEP == 0:
                     ctx.check()
-                if addr not in found and valid_descriptor(tctx, addr) is not None:
-                    found.add(addr)
+                if addr not in found:
+                    costly(addr)
+                    if valid_descriptor(tctx, addr) is not None:
+                        found.add(addr)
     if type_roots is not None:
         extra = 0
         try:
@@ -759,8 +794,10 @@ def _extra_candidates(image: MemoryImage, tctx: TypeContext, md: ModuleData, opt
                     break
                 if extra % _CANDIDATE_STEP == 0:
                     ctx.check()
-                if addr not in found and valid_descriptor(tctx, addr) is not None:
-                    found.add(addr)
+                if addr not in found:
+                    costly(addr)
+                    if valid_descriptor(tctx, addr) is not None:
+                        found.add(addr)
         except AnalysisCancelled:
             raise
         except Exception as exc:  # caller-supplied roots are an optional extra
@@ -833,14 +870,15 @@ def _recover_types(image: MemoryImage, md: ModuleData, version: PclnVersion,
                 except ParseError:
                     continue
     if not names_known or not fields_known:
-        layout = detect_type_layout(tctx, roots, name_encoding_known=names_known, field_encoding_known=fields_known)
+        layout = detect_type_layout(tctx, roots, name_encoding_known=names_known, field_encoding_known=fields_known,
+                                    should_cancel=ctx.should_cancel)
         tctx = tctx.with_layout(layout)
     extra: List[int] = []
     if options.scan_types:
         ctx.step("Searching for type descriptors outside typelinks")
         extra = _extra_candidates(image, tctx, md, options, type_roots, ctx)
     if len(layout.map_layouts()) > 1:
-        layout = detect_map_layout(tctx, roots + extra)
+        layout = detect_map_layout(tctx, roots + extra, should_cancel=ctx.should_cancel)
         tctx = tctx.with_layout(layout)
     # one budget for the fields, methods and parameters both collections decode (shared member arrays would
     # otherwise be decoded again for every descriptor that points at them), and one for the name and tag
@@ -942,9 +980,15 @@ def _locate(image: MemoryImage, hints: Sequence[SectionHint], go_version: Option
 
 
 def load_pclntab(image: MemoryImage, sections: Sequence[SectionHint] = (), *, symbols: Mapping[str, int] = {},
-                 entry_point: Optional[int] = None) -> Tuple[Optional[PclnTab], Optional[ModuleData], List[str]]:
-    """Locate and parse only the pclntab (and the moduledata for its text base)."""
-    ctx = _Context(None, None)
+                 entry_point: Optional[int] = None, progress: Optional[ProgressFunc] = None,
+                 should_cancel: Optional[CancelFunc] = None
+                 ) -> Tuple[Optional[PclnTab], Optional[ModuleData], List[str]]:
+    """Locate and parse only the pclntab (and the moduledata for its text base).
+
+    ``progress`` receives step messages; ``should_cancel`` is polled throughout and stops the search with
+    :class:`AnalysisCancelled`.
+    """
+    ctx = _Context(progress, should_cancel)
     choice, _others = _locate(image, sections, None, ctx)
     if choice is None:
         return None, None, ["no pclntab found"] + list(ctx.all_warnings())
@@ -952,7 +996,7 @@ def load_pclntab(image: MemoryImage, sections: Sequence[SectionHint] = (), *, sy
     text_map = _text_map(image, md, ctx)
     text, _source = _text_base(choice, md, sections, ctx, image, symbols, entry_point)
     try:
-        return _parse_table(choice, text, text_map, md, image, None), md, list(ctx.all_warnings())
+        return _parse_table(choice, text, text_map, md, image, None, ctx), md, list(ctx.all_warnings())
     except ParseError as exc:
         return None, md, list(ctx.all_warnings()) + [f"pclntab at {choice.addr:#x} is unreadable: {exc}"]
 
@@ -1005,7 +1049,8 @@ def analyze_image(image: MemoryImage, *, sections: Sequence[SectionHint] = (),
         if options.functions:
             ctx.step("Decoding function names")
             try:
-                tab = _parse_table(choice, text_start, text_map, md, image, vt[1] if vt and vt[0] == 1 else None)
+                tab = _parse_table(choice, text_start, text_map, md, image, vt[1] if vt and vt[0] == 1 else None,
+                                   ctx)
             except ParseError as exc:
                 ctx.warn(f"pclntab at {choice.addr:#x} is unreadable: {exc}")
             if tab is not None:
