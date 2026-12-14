@@ -94,7 +94,7 @@ def test_name_and_description(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.match(version) and SERVER_VERSION_RE.match(version) and len(version) <= 16
-    assert version == "1.2.0"
+    assert version == "1.2.1"
     from go_recover import __version__
 
     assert __version__ == version
@@ -162,21 +162,41 @@ def _section(text, heading):
     return text[start:] if end < 0 else text[start:end]
 
 
-def test_the_readme_credits_the_prior_art():
+def test_the_readme_credits_the_prior_art(manifest):
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "## Prior art" in readme
     prior = _section(readme, "## Prior art")
     for project in ("GoReSym", "github.com/mandiant/GoReSym", "redress", "github.com/goretk/redress",
-                    "github.com/goretk/gore", "IDAGolangHelper", "Ghidra", "github.com/golang/go"):
+                    "github.com/goretk/gore", "IDAGolangHelper", "Ghidra", "github.com/golang/go",
+                    # the Binary Ninja community extensions for Go programs
+                    "GoLang binary parser", "github.com/dipusone/golang_pclntab_parser",
+                    "Add GoReSym Info", "github.com/xusheng6/binja-GoReSym",
+                    "GO Loader Assist", "github.com/f0rki/bn-goloader",
+                    "Golang Symbol Restore", "github.com/d-we/binja-golang-symbol-restore",
+                    "Golang Symbol Restore 1.18+", "github.com/scmerrill/golang_1_18_restore_names",
+                    # tools for IDA Pro, Ghidra and standalone use
+                    "golang_loader_assist", "github.com/strazzere/golang_loader_assist",
+                    "go_parser", "github.com/0xjiayu/go_parser",
+                    "AlphaGolang", "github.com/SentineLabs/AlphaGolang",
+                    "Hex-Rays", "docs.hex-rays.com", "gotools", "github.com/felberj/gotools"):
         assert project in prior, project
-    # each project with its authors and license (as the repositories declare them)
+    # each project with its authors and license (as the repositories and the catalog declare them)
     flat = " ".join(prior.split())
-    for credit in ("Mandiant (MIT License)", "Joakim Kennedy (AGPL-3.0)", "library (AGPL-3.0)",
+    for credit in ("Mandiant (MIT License)", "Joakim Kennedy (AGPL-3.0)",
+                   "library (most files under a BSD-style license, a few features under AGPL-3.0)",
                    "sibears (the repository declares no license)", "National Security Agency (Apache-2.0)",
-                   "The Go Authors, BSD-3-Clause"):
+                   "The Go Authors, BSD-3-Clause", "Jacopo Ferrigno (MIT License)", "Xusheng (MIT License)",
+                   "Michael Rodler (MIT License)", "Daniel Weber (MIT License)", "Spencer Merrill (MIT License)",
+                   "Tim Strazzere (GPL-3.0)", "0xjiayu (MIT License)", "SentinelLabs (GPL-3.0)",
+                   "Jonas Felber (MIT License)"):
         assert credit in flat, credit
     assert "No code from these projects is used" in flat and "not affiliated with or endorsed by" in flat
     assert "sincerely grateful" in flat and "small, partial helper" in flat
+    # the long description, shown in the Extension Manager instead of the README, credits them too
+    long = " ".join(manifest["longdescription"].split())
+    for credit in ("GoReSym", "GoLang binary parser", "Add GoReSym Info", "GO Loader Assist",
+                   "Golang Symbol Restore", "no code from them is used", "not affiliated with or endorsed by"):
+        assert credit in long, credit
 
 
 SUPERIORITY = re.compile(r"\b(?:the (?:first|only) (?:tool|plugin|implementation)|best|better than|faster than|"

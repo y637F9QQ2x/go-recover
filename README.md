@@ -170,21 +170,62 @@ Recovering function names, types and build information from the runtime
 metadata of Go programs is well-established work, and this plugin builds on
 what others explored, documented and shared before. We are sincerely grateful
 to the authors of these projects. This plugin is only a small, partial helper
-that brings part of that work into Binary Ninja; the projects below have been
-used and refined by many analysts, and they are the natural place to turn
-for work outside Binary Ninja or where this plugin falls short.
+that brings part of that work into Binary Ninja: it reads the pclntab,
+moduledata, type descriptors, itabs and build info of the open view with its
+own parsers, as the Features section describes. The projects below are well
+worth a look.
+
+Binary Ninja community extensions, listed in the Extension Manager, that
+recover Go metadata:
+
+- [GoLang binary parser](https://github.com/dipusone/golang_pclntab_parser)
+  by Jacopo Ferrigno (MIT License), which restores function names from the
+  pclntab, recovers the user-defined and runtime Go types as Binary Ninja
+  types, organizes the functions in containers and comments each function
+  with its source file.
+- [Add GoReSym Info](https://github.com/xusheng6/binja-GoReSym) by Xusheng
+  (MIT License), which reads the JSON output of GoReSym (below) and creates
+  and names the functions it lists, grouped by package.
+- [GO Loader Assist](https://github.com/f0rki/bn-goloader) by Michael Rodler
+  (MIT License), which parses the Go symbol table and creates and renames
+  functions, porting parts of golang_loader_assist (below).
+- [Golang Symbol Restore](https://github.com/d-we/binja-golang-symbol-restore)
+  by Daniel Weber (MIT License) and
+  [Golang Symbol Restore 1.18+](https://github.com/scmerrill/golang_1_18_restore_names)
+  by Spencer Merrill (MIT License), which restore function names from the
+  pclntab.
+
+Tools for IDA Pro, Ghidra and standalone use:
 
 - [GoReSym](https://github.com/mandiant/GoReSym) by Mandiant (MIT License),
   a standalone Go symbol parser that extracts the build information,
   function metadata, types and interfaces of Go programs.
 - [redress](https://github.com/goretk/redress) by Joakim Kennedy (AGPL-3.0),
-  a tool for analyzing stripped Go binaries, built on his
-  [GoRE](https://github.com/goretk/gore) library (AGPL-3.0).
+  a tool for analyzing stripped Go binaries, built on the
+  [GoRE](https://github.com/goretk/gore) library (most files under a
+  BSD-style license, a few features under AGPL-3.0).
+- [golang_loader_assist](https://github.com/strazzere/golang_loader_assist)
+  by Tim Strazzere (GPL-3.0), the IDA Pro script that accompanies his article
+  "Reversing GO binaries like a pro".
 - [IDAGolangHelper](https://github.com/sibears/IDAGolangHelper) by sibears
   (the repository declares no license), which renames functions and recovers
   types of Go binaries in IDA Pro.
+- [go_parser](https://github.com/0xjiayu/go_parser) by 0xjiayu (MIT License),
+  which parses the moduledata, pclntab, strings, types and itabs of Go
+  binaries in IDA Pro.
+- [AlphaGolang](https://github.com/SentineLabs/AlphaGolang) by Juan Andres
+  Guerrero-Saade of SentinelLabs (GPL-3.0), a collection of IDAPython scripts
+  that splits the analysis of a Go binary into concrete steps.
+- The [golang plugin](https://docs.hex-rays.com/user-guide/plugins/plugins-shipped-with-ida/golang-plugin)
+  that Hex-Rays ships with IDA, which reads function information from the
+  pclntab and type information from the typelinks table.
+- [gotools](https://github.com/felberj/gotools) by Jonas Felber (MIT License),
+  a Ghidra extension that recovers function names and the number of arguments
+  and return types of Go functions.
 - [Ghidra](https://github.com/NationalSecurityAgency/ghidra) by the National
-  Security Agency (Apache-2.0), whose Go support analyzes Go binaries.
+  Security Agency (Apache-2.0), whose Golang Symbols and Golang Strings
+  analyzers analyze the function symbols and runtime type information of Go
+  binaries and label their strings.
 
 The formats themselves are described by the [Go](https://github.com/golang/go)
 project (The Go Authors, BSD-3-Clause): its runtime sources, the `debug/gosym`

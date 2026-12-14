@@ -514,3 +514,99 @@ def test_files_walks_the_names_without_splitting_the_whole_region():
     finally:
         tracemalloc.stop()
     assert names == ["", "", ""] and peak < 1 << 20
+
+
+# --------------------------------------------------------------------------- shared and overlapping function names
+
+
+def _hostile_names_table(n, *, name_offsets=None, name=b"A" * (1 << 16) + b"\0"):
+    """A Go 1.2-layout table (32-bit, little endian) of ``n`` entries at pc 0x1000 (a crafted binary).
+
+    By default every functab entry points at one ``_func`` whose nameoff names
+    one 64 KiB name.  ``name_offsets`` gives every entry its own ``_func``
+    with that offset into ``name`` instead (overlapping suffixes of one name).
+    """
+    record = struct.Struct("<IiiIIIIII")  # entry, nameoff, args, deferreturn, pcsp, pcfile, pcln, npcdata, last
+    functab = 12
+    funcs_at = functab + (2 * n + 1) * 4 + 4
+    records = 1 if name_offsets is None else n
+    filetab = funcs_at + records * record.size
+    names_at = filetab + 4  # the names come last: nothing after them ends a name that lacks its NUL
+    blob = bytearray(struct.pack("<IBBBBI", 0xFFFFFFFB, 0, 0, 1, 4, n))
+    for i in range(n):
+        blob += struct.pack("<II", 0x1000, funcs_at + (0 if name_offsets is None else i * record.size))
+    blob += struct.pack("<II", 0x1010, filetab)
+    for i in range(records):
+        blob += record.pack(0x1000, names_at + (0 if name_offsets is None else name_offsets[i]), 0, 0, 0, 0, 0, 0, 0)
+    blob += struct.pack("<I", 1) + name
+    return bytes(blob)
+
+
+def _traced(fn, *args, **kwargs):
+    """``(result or raised exception, peak traced bytes)``."""
+    tracemalloc.start()
+    try:
+        try:
+            result = fn(*args, **kwargs)
+        except Exception as exc:  # the caller checks the type
+            result = exc
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    return result, peak
+
+
+def test_entries_that_share_a_name_share_one_decoded_name():
+    blob = _hostile_names_table(200)  # 200 x 64 KiB referenced: under the 16 MiB floor of the name budget
+    tab, peak = _traced(parse_pclntab, blob, 0)
+    assert len(tab) == 200 and tab.invalid_entries == 0
+    assert len({id(entry.name) for entry in tab.func_entries}) == 1 and len(tab.func_entries[0].name) == 1 << 16
+    assert peak < 2 << 20
+
+
+def test_a_shared_long_name_cannot_amplify_memory():
+    from go_recover.core.image import MemoryImage
+    from go_recover.core.recover import RecoverOptions, analyze_image
+
+    blob = _hostile_names_table(4000)  # 98 KiB of input naming 250 MiB without the budget
+    started = time.monotonic()
+    error, peak = _traced(parse_pclntab, blob, 0)
+    assert isinstance(error, LimitError) and "function names" in str(error)
+    assert peak < 20 << 20
+    options = RecoverOptions(buildinfo=False, types=False, itabs=False, entry_positions=False)
+    meta, peak = _traced(analyze_image, MemoryImage.from_bytes(blob, 0, ptrsize=4), options=options)
+    assert meta.pclntab_address == 0 and meta.functions == ()
+    assert any("unreadable" in warning and "function names" in warning for warning in meta.warnings)
+    assert peak < 20 << 20
+    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+
+
+def test_overlapping_names_and_unterminated_names_are_charged_too():
+    # distinct offsets into one 64 KiB name: no two entries share a name, so only the budget bounds the copies
+    overlapping = _hostile_names_table(2048, name_offsets=list(range(2048)))
+    started = time.monotonic()
+    error, peak = _traced(parse_pclntab, overlapping, 0)
+    assert isinstance(error, LimitError) and "function names" in str(error)
+    assert peak < 40 << 20  # about the 16 MiB budget, not 2048 x 64 KiB
+    # no NUL after the offsets: every lookup scans 64 KiB and finds no name, and the scanned bytes are charged
+    blob = _hostile_names_table(2048, name_offsets=list(range(2048)), name=b"B" * (3 << 16))
+    error, peak = _traced(parse_pclntab, blob, 0)
+    assert isinstance(error, LimitError) and "function names" in str(error) and peak < 20 << 20
+    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+
+
+@pytest.mark.parametrize("version, ptrsize, big", list(_variants()))
+def test_name_sharing_leaves_well_formed_tables_unchanged(version, ptrsize, big):
+    from go_recover.core.pclntab import _name_at
+
+    funcs = sample_funcs(TEXT)
+    blob = pclntab_fixture(version, funcs, ptrsize=ptrsize, big_endian=big, text_start=TEXT)
+    tab = parse_pclntab(blob, 0)
+    h = tab.header
+    if h.version is PclnVersion.V12:
+        start, end = h.offset, len(blob)
+    else:
+        start, end = h.offset + h.funcname_offset, h.offset + h.cu_offset
+    assert [e.name for e in tab] == [f.name for f in funcs]
+    assert [e.name for e in tab] == [_name_at(blob, start + e.name_offset, end) for e in tab]
+    assert tab.invalid_entries == 0 and len({id(e.name) for e in tab}) == len(funcs)

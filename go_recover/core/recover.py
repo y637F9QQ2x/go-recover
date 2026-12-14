@@ -25,6 +25,7 @@ Without a build info header the Go version is taken from the
 
 from __future__ import annotations
 
+import bisect
 import re
 from collections import Counter
 from dataclasses import dataclass, field
@@ -40,9 +41,9 @@ from .moduledata import (MIN_SCORE, ModuleData, TextMap, moduledata_candidates, 
                          parse_textsectmap, pcln_version_of_layout, scan_moduledata)
 from .pclntab import PclnHeader, PclnTab, PclnVersion, iter_pclntab_candidates, parse_pclntab, \
     parse_pclntab_header
-from .types import (MAX_TYPES, GoItab, GoType, Kind, TypeContext, TypeLayout, collect_types, detect_map_layout,
-                    detect_type_layout, member_budget, parse_itab, parse_typelinks, pointers_into, sweep_types,
-                    valid_descriptor, walk_itabs, walk_types)
+from .types import (MAX_TYPES, NAME_CHAR_BUDGET, GoItab, GoType, Kind, TypeContext, TypeLayout, collect_types,
+                    detect_map_layout, detect_type_layout, member_budget, parse_itab, parse_typelinks, pointers_into,
+                    sweep_types, valid_descriptor, walk_itabs, walk_types)
 
 __all__ = [
     "PARTS",
@@ -66,6 +67,12 @@ MAX_VERSION_CANDIDATES = 256
 MAX_ITABS = 1 << 20
 MAX_PCLNTAB_CANDIDATES = 16
 MAX_EXTRA_ROOTS = 1 << 20
+#: Distinct sections named like a Go table that one search uses (a well-formed binary has one of each).
+MAX_SECTION_HINTS = 16
+#: Itab function slots one analysis decodes in all (also bounded by :func:`~.types.member_budget`).
+MAX_ITAB_SLOTS = 1 << 22
+#: Type descriptor candidates from data pointers or code references between two cancellation checks.
+_CANDIDATE_STEP = 256
 #: Warnings one analysis keeps; further ones are only counted (a crafted file can produce one per candidate).
 MAX_WARNINGS = 256
 #: Build info header candidates between two cancellation checks.
@@ -209,15 +216,12 @@ def _runs(image: MemoryImage) -> List[_Run]:
     return [_Run(group) for group in runs]
 
 
-def _hint_runs(image: MemoryImage, hints: Sequence[SectionHint],
-               suffixes: Sequence[str]) -> List[Tuple[int, bytes, int]]:
-    """``(address, data, offset)`` for every hinted section whose name ends with one of ``suffixes``."""
-    found = []
-    for hint in hints:
-        if hint.name.endswith(tuple(suffixes)) and image.contains(hint.start):
-            data, offset = image.contiguous(hint.start)
-            found.append((hint.start, data, offset))
-    return found
+def _run_at(runs: Sequence[_Run], starts: Sequence[int], addr: int) -> Optional[_Run]:
+    """The run holding ``addr`` (``starts`` are the runs' start addresses, ascending)."""
+    index = bisect.bisect_right(starts, addr) - 1
+    if index >= 0 and runs[index].start <= addr < runs[index].start + len(runs[index].data):
+        return runs[index]
+    return None
 
 
 class _Context:
@@ -260,12 +264,52 @@ class _Context:
         return self._run_cache[1]
 
 
+def _hint_runs(image: MemoryImage, hints: Sequence[SectionHint], suffixes: Sequence[str], ctx: _Context, *,
+               per_run: bool = False) -> List[Tuple[int, bytes, int]]:
+    """``(address, data, offset)`` for the hinted sections whose name ends with one of ``suffixes``.
+
+    ``data`` is the analysis' one copy of the run holding the section
+    (:meth:`_Context.runs`), never a new one.  Each address is used once and
+    at most :data:`MAX_SECTION_HINTS` entries are returned (a warning counts
+    the rest).  ``per_run`` keeps only the lowest hinted offset of each run:
+    a search from there covers the later ones.
+    """
+    runs = ctx.runs(image)
+    starts = [run.start for run in runs]
+    ends = tuple(suffixes)
+    found: List[Tuple[int, bytes, int]] = []
+    by_run: Dict[int, int] = {}
+    seen: Set[int] = set()
+    skipped = 0
+    for hint in hints:
+        if hint.start in seen or not hint.name.endswith(ends):
+            continue
+        run = _run_at(runs, starts, hint.start)
+        if run is None:
+            continue
+        seen.add(hint.start)
+        offset = hint.start - run.start
+        if per_run and run.start in by_run:
+            index = by_run[run.start]
+            if offset < found[index][2]:
+                found[index] = (hint.start, run.data, offset)
+            continue
+        if len(found) >= MAX_SECTION_HINTS:
+            skipped += 1
+            continue
+        by_run[run.start] = len(found)
+        found.append((hint.start, run.data, offset))
+    if skipped:
+        ctx.warn(f"{skipped} more sections named like Go tables were ignored")
+    return found
+
+
 # ---------------------------------------------------------------------------- build info
 
 
 def _find_buildinfo(image: MemoryImage, hints: Sequence[SectionHint], ctx: _Context
                     ) -> Tuple[Optional[BuildInfo], Optional[int]]:
-    places: List[Tuple[int, bytes, int]] = _hint_runs(image, hints, (".go.buildinfo", "__go_buildinfo"))
+    places = _hint_runs(image, hints, (".go.buildinfo", "__go_buildinfo"), ctx, per_run=True)
     runs = sorted(ctx.runs(image), key=lambda run: (run.executable, not run.writable, run.start))
     places += [(run.start, run.data, 0) for run in runs]
     seen = set()
@@ -412,7 +456,7 @@ def _exec_coverage(image: MemoryImage, choice: _Choice) -> float:
 def _select_pclntab(image: MemoryImage, hints: Sequence[SectionHint], go_version: Optional[Tuple[int, int, int]],
                     ctx: _Context) -> Tuple[Optional[_Choice], Tuple[int, ...]]:
     """The pclntab to use and the addresses of other tables that were found but not used."""
-    for addr, data, offset in _hint_runs(image, hints, ("gopclntab",)):
+    for addr, data, offset in _hint_runs(image, hints, ("gopclntab",), ctx):
         try:
             return _Choice(parse_pclntab_header(data, offset), data, offset, addr), ()
         except ParseError as exc:
@@ -441,13 +485,16 @@ def _select_pclntab(image: MemoryImage, hints: Sequence[SectionHint], go_version
 def _structural_pclntab(image: MemoryImage, ctx: _Context) -> Optional[_Choice]:
     """Find the moduledata by its shape and take the pclntab layout from it (pclntab magic unknown)."""
     arch = Arch("", image.ptrsize, image.big_endian)
-    runs = sorted((r for r in ctx.runs(image) if not r.executable), key=lambda run: (not run.writable, run.start))
+    every = ctx.runs(image)
+    starts = [run.start for run in every]
+    runs = sorted((r for r in every if not r.executable), key=lambda run: (not run.writable, run.start))
     for run in runs:
         for md in scan_moduledata(run.data, arch, base=run.start, should_cancel=ctx.should_cancel):
             pcl = md.pclntab
-            if not image.contains(pcl, 8):
+            held = _run_at(every, starts, pcl) if image.contains(pcl, 8) else None
+            if held is None:
                 continue
-            data, offset = image.contiguous(pcl)
+            data, offset = held.data, pcl - held.start  # the analysis' copy of the run, not a new join
             version = pcln_version_of_layout(md.layout)
             try:
                 header = parse_pclntab_header(data, offset, version=version, big_endian=image.big_endian)
@@ -685,6 +732,7 @@ def _extra_candidates(image: MemoryImage, tctx: TypeContext, md: ModuleData, opt
     """Type descriptors not reachable from typelinks/itabs: region sweep, data pointers, caller roots."""
     found: Set[int] = set(sweep_types(tctx, max_types=options.max_types, should_cancel=ctx.should_cancel))
     lo, hi = md.types, md.etypes
+    checked = 0
     for region in image.regions:
         if region.executable:
             continue
@@ -697,6 +745,9 @@ def _extra_candidates(image: MemoryImage, tctx: TypeContext, md: ModuleData, opt
             chunk = view[start - region.start:end - region.start]  # a view, not a copy of the region
             for addr in pointers_into(chunk, start, lo, hi, ptrsize=md.ptrsize, big_endian=md.big_endian,
                                       should_cancel=ctx.should_cancel):
+                checked += 1
+                if checked % _CANDIDATE_STEP == 0:
+                    ctx.check()
                 if addr not in found and valid_descriptor(tctx, addr) is not None:
                     found.add(addr)
     if type_roots is not None:
@@ -706,6 +757,8 @@ def _extra_candidates(image: MemoryImage, tctx: TypeContext, md: ModuleData, opt
                 extra += 1
                 if extra > MAX_EXTRA_ROOTS:
                     break
+                if extra % _CANDIDATE_STEP == 0:
+                    ctx.check()
                 if addr not in found and valid_descriptor(tctx, addr) is not None:
                     found.add(addr)
         except AnalysisCancelled:
@@ -772,7 +825,8 @@ def _recover_types(image: MemoryImage, md: ModuleData, version: PclnVersion,
         else:
             order = "big" if md.big_endian else "little"
             p = md.ptrsize
-            itab_addrs = [int.from_bytes(raw[i * p:(i + 1) * p], order) for i in range(count)]
+            # the linker emits each itab once: repeated entries would only decode the same itab again
+            itab_addrs = list(dict.fromkeys(int.from_bytes(raw[i * p:(i + 1) * p], order) for i in range(count)))
             for addr in itab_addrs:
                 try:
                     roots += [image.ptr(addr), image.ptr(addr + p)]
@@ -789,45 +843,81 @@ def _recover_types(image: MemoryImage, md: ModuleData, version: PclnVersion,
         layout = detect_map_layout(tctx, roots + extra)
         tctx = tctx.with_layout(layout)
     # one budget for the fields, methods and parameters both collections decode (shared member arrays would
-    # otherwise be decoded again for every descriptor that points at them)
+    # otherwise be decoded again for every descriptor that points at them), and one for the name and tag
+    # characters they hold (members can share one long name)
     budget = member_budget(options.max_types)
+    name_budget = NAME_CHAR_BUDGET
     collection = collect_types(tctx, roots, max_types=options.max_types, should_cancel=ctx.should_cancel,
-                               max_members=budget)
+                               max_members=budget, max_name_chars=name_budget)
     types = dict(collection.types)
     errors = dict(collection.errors)
     truncated = collection.truncated
     capped = collection.members_capped
+    names_capped = collection.names_capped
     from_scan = 0
     remaining = [addr for addr in extra if addr not in types]
-    if remaining and not truncated and not capped:
+    if remaining and not truncated and not capped and not names_capped:
         ctx.step("Decoding type descriptors found outside typelinks")
         more = collect_types(tctx, remaining, max_types=max(0, options.max_types - len(types)),
                              should_cancel=ctx.should_cancel, skip=set(types),
-                             max_members=max(0, budget - collection.members))
+                             max_members=max(0, budget - collection.members),
+                             max_name_chars=max(0, name_budget - collection.name_chars))
         from_scan = len(more.types)
         types.update(more.types)
         for addr, text in more.errors.items():
             errors.setdefault(addr, text)
         truncated = more.truncated
         capped = more.members_capped
+        names_capped = more.names_capped
     if errors:
         ctx.warn(f"{len(errors)} type descriptors could not be decoded")
     if truncated:
         ctx.warn(f"type recovery stopped at {options.max_types} types (setting go_recover.maxTypes)")
     if capped:
         ctx.warn(f"type recovery stopped after decoding {budget} fields, methods and parameters")
+    if names_capped:
+        ctx.warn(f"type recovery stopped after decoding {name_budget} characters of names and tags")
     layout = _itab_hash_layout(image, layout, itab_addrs, types)
+    itabs = _decode_itabs(image, itab_addrs, types, layout, options, ctx)
+    ordered = tuple(types[addr] for addr in sorted(types))
+    return ordered, tuple(itabs), layout, from_scan
+
+
+def _decode_itabs(image: MemoryImage, itab_addrs: Sequence[int], types: Mapping[int, GoType], layout: TypeLayout,
+                  options: RecoverOptions, ctx: _Context) -> List[GoItab]:
+    """The itabs at ``itab_addrs``, each with one function slot per method of its interface.
+
+    ``abi.ITab.Size``: an itab whose ``fun[0]`` is 0 (the type does not
+    implement the interface) has one slot.  The slots of all itabs count
+    against one budget (a warning tells when it stops the decoding), and
+    cancellation is polled every 1024 itabs and every 65536 slots.
+    """
+    slot_budget = min(member_budget(options.max_types), MAX_ITAB_SLOTS)
     itabs: List[GoItab] = []
-    for addr in itab_addrs:
+    slots = 0
+    for index, addr in enumerate(itab_addrs):
+        if index % 1024 == 0:
+            ctx.check()
         try:
             inter = image.ptr(addr)
             iface = types.get(inter)
             count = len(iface.imethods) if iface is not None and iface.kind == Kind.Interface else 0
+            if count and parse_itab(image, addr, nmethods=1, layout=layout).functions[0] == 0:
+                count = 1
+        except ParseError:
+            continue
+        if slots + count > slot_budget:
+            ctx.warn(f"itab decoding stopped after {len(itabs)} itabs ({slots} method slots)")
+            break
+        before = slots
+        slots += count
+        if before >> 16 != slots >> 16:
+            ctx.check()
+        try:
             itabs.append(parse_itab(image, addr, nmethods=count, layout=layout))
         except ParseError:
             continue
-    ordered = tuple(types[addr] for addr in sorted(types))
-    return ordered, tuple(itabs), layout, from_scan
+    return itabs
 
 
 # ---------------------------------------------------------------------------- entry points

@@ -138,6 +138,14 @@ MAX_METHODS = 1 << 16
 MAX_TYPES = 1 << 20
 MAX_NAME_LEN = 1 << 16
 MAX_ERRORS = 1 << 12
+#: Characters of member names and tags one descriptor's field, interface method or method array may reference.
+#: Members can share one 64 KiB name record, so the per-name and per-count caps alone allow 64 KiB x 65536.
+MAX_DESCRIPTOR_NAME_CHARS = 1 << 22
+#: Default cap on the name and tag characters the descriptors of one collection (or sweep) reference in all.
+NAME_CHAR_BUDGET = 1 << 27
+#: Characters of decoded names one :class:`TypeContext` keeps for reuse (names shared by many members are then
+#: decoded and stored once); names decoded beyond it are still returned, only not kept.
+NAME_CACHE_CHARS = 1 << 22
 #: Cancellation is polled whenever the decoded member count (fields, methods, parameters) crosses a multiple of this.
 _WORK_POLL = 1 << 16
 #: Field types :func:`detect_type_layout` examines at most while voting on the field offset encoding.
@@ -351,6 +359,9 @@ class TypeContext:
     text_base: Optional[int] = None
     text_addr: Optional[Callable[[int], int]] = field(default=None, repr=False, compare=False)
     reader: ByteReader = field(init=False, repr=False, compare=False)
+    #: Decoded names by offset (see :data:`NAME_CACHE_CHARS`); per instance, so a new layout starts empty.
+    _names: Dict[int, GoName] = field(default_factory=dict, init=False, repr=False, compare=False)
+    _name_chars: List[int] = field(default_factory=lambda: [0], init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "reader", ByteReader(self.data, big_endian=self.big_endian, ptrsize=self.ptrsize))
@@ -439,7 +450,28 @@ def parse_name(data: Buffer, offset: int, *, varint_names: bool = True, big_endi
 
 
 def _name_at(ctx: TypeContext, offset: int) -> GoName:
-    return parse_name(ctx.data, offset, varint_names=ctx.layout.varint_names, big_endian=ctx.big_endian)
+    """:func:`parse_name` at ``offset`` with ``ctx``'s layout; names shared by many members are decoded once."""
+    cached = ctx._names.get(offset)
+    if cached is not None:
+        return cached
+    name = parse_name(ctx.data, offset, varint_names=ctx.layout.varint_names, big_endian=ctx.big_endian)
+    chars = len(name.name) + len(name.tag)
+    if ctx._name_chars[0] + chars <= NAME_CACHE_CHARS:
+        ctx._name_chars[0] += chars
+        ctx._names[offset] = name
+    return name
+
+
+def _charge_member(chars: int, more: int, addr: int) -> int:
+    """``chars + more``; :class:`LimitError` past :data:`MAX_DESCRIPTOR_NAME_CHARS`.
+
+    Every member of a descriptor's field, interface method or method array may
+    point at one shared long name; this bounds the characters one array references.
+    """
+    chars += more
+    if chars > MAX_DESCRIPTOR_NAME_CHARS:
+        raise LimitError(f"member names and tags exceed {MAX_DESCRIPTOR_NAME_CHARS} characters", addr)
+    return chars
 
 
 def _name_off(ctx: TypeContext, off: int) -> str:
@@ -561,9 +593,11 @@ def parse_type_at(ctx: TypeContext, addr: int) -> GoType:
         imethods = []
         if count:
             moff = ctx.offset_of(methods_ptr, count * _IMETHOD_SIZE)
+            chars = 0
             for i in range(count):
                 name_off, typ_off = r.i32(moff + i * _IMETHOD_SIZE), r.i32(moff + i * _IMETHOD_SIZE + 4)
                 mname = _name_at(ctx, ctx.types_offset + name_off)
+                chars = _charge_member(chars, len(mname.name) + len(mname.tag), addr)
                 imethods.append(GoIMethod(mname.name, _type_off(ctx, typ_off), mname.exported))
             parts.append(("imethods", methods_ptr, count))
         info.update(imethods=tuple(imethods), pkg_path=_name_at(ctx, ctx.offset_of(pkg_ptr)).name if pkg_ptr else "")
@@ -578,9 +612,11 @@ def parse_type_at(ctx: TypeContext, addr: int) -> GoType:
         fields = []
         if count:
             foff = ctx.offset_of(fields_ptr, count * 3 * p)
+            chars = 0
             for i in range(count):
                 pos = foff + i * 3 * p
                 fname = _name_at(ctx, ctx.offset_of(r.ptr(pos)))
+                chars = _charge_member(chars, len(fname.name) + len(fname.tag), addr)
                 raw = r.ptr(pos + 2 * p)
                 ftype = r.ptr(pos + p)
                 field_name = fname.name
@@ -591,6 +627,7 @@ def parse_type_at(ctx: TypeContext, addr: int) -> GoType:
                     field_offset, embedded = raw, fname.embedded or not field_name
                     if not field_name:
                         field_name = _embedded_name(ctx, ftype)
+                        chars = _charge_member(chars, len(field_name), addr)
                 if field_offset > size:
                     raise ParseError(f"field {field_name!r} lies outside its struct", addr)
                 fields.append(GoField(field_name, ftype, field_offset, embedded, fname.tag, fname.exported))
@@ -659,10 +696,12 @@ def _uncommon_at(ctx: TypeContext, addr: int, pos: int) -> _Uncommon:
     if mcount:
         start = pos + moff
         r.check(start, mcount * _METHOD_SIZE)
+        chars = 0
         for i in range(mcount):
             at = start + i * _METHOD_SIZE
             name_off, mtyp, ifn, tfn = r.i32(at), r.i32(at + 4), r.i32(at + 8), r.i32(at + 12)
             mname = _name_at(ctx, ctx.types_offset + name_off)
+            chars = _charge_member(chars, len(mname.name) + len(mname.tag), addr)
             methods.append(GoMethod(mname.name, _type_off(ctx, mtyp), _text_off(ctx, ifn), _text_off(ctx, tfn),
                                     mname.exported))
     return pkg_path, tuple(methods), pos, moff
@@ -674,13 +713,16 @@ def _uncommon_at(ctx: TypeContext, addr: int, pos: int) -> _Uncommon:
 @dataclass(frozen=True)
 class TypeCollection:
     """``members_capped`` tells that the member budget (``max_members``) stopped the collection;
-    ``members`` is the work done against it (one per descriptor plus its fields, methods and parameters)."""
+    ``members`` is the work done against it (one per descriptor plus its fields, methods and parameters).
+    ``names_capped`` and ``name_chars`` are the same for the name budget (``max_name_chars``)."""
 
     types: Dict[int, GoType]
     errors: Dict[int, str]
     truncated: bool = False
     members_capped: bool = False
     members: int = 0
+    names_capped: bool = False
+    name_chars: int = 0
 
 
 def member_budget(max_types: int) -> int:
@@ -697,6 +739,12 @@ def _member_count(parsed: GoType) -> int:
             + len(parsed.results))
 
 
+def _referenced_chars(parsed: GoType) -> int:
+    """The name and tag characters a decoded descriptor holds (what a metadata export writes out for it)."""
+    return (len(parsed.name) + len(parsed.pkg_path) + sum(len(f.name) + len(f.tag) for f in parsed.fields)
+            + sum(len(m.name) for m in parsed.imethods) + sum(len(m.name) for m in parsed.methods))
+
+
 def _crossed(before: int, after: int) -> bool:
     """True when the work count passed a multiple of :data:`_WORK_POLL` (time to poll for cancellation)."""
     return before // _WORK_POLL != after // _WORK_POLL
@@ -704,7 +752,8 @@ def _crossed(before: int, after: int) -> bool:
 
 def collect_types(ctx: TypeContext, roots: Iterable[int], *, max_types: int = MAX_TYPES,
                   should_cancel: Optional[Callable[[], bool]] = None,
-                  skip: Optional[AbstractSet[int]] = None, max_members: Optional[int] = None) -> TypeCollection:
+                  skip: Optional[AbstractSet[int]] = None, max_members: Optional[int] = None,
+                  max_name_chars: Optional[int] = None) -> TypeCollection:
     """Parse ``roots`` and every type reachable from them (breadth first, no recursion).
 
     Unparseable descriptors are recorded in ``errors`` (at most
@@ -712,9 +761,13 @@ def collect_types(ctx: TypeContext, roots: Iterable[int], *, max_types: int = MA
     Addresses in ``skip`` (types collected before) are neither parsed nor followed.
     ``max_members`` (default :func:`member_budget`) caps the fields, methods
     and parameters decoded in all; reaching it stops the collection with
-    ``members_capped`` set.
+    ``members_capped`` set.  ``max_name_chars`` (default
+    :data:`NAME_CHAR_BUDGET`) caps the name and tag characters the decoded
+    descriptors hold in all (many can share one long name); reaching it
+    stops the collection with ``names_capped`` set.
     """
     budget = member_budget(max_types) if max_members is None else max_members
+    name_budget = NAME_CHAR_BUDGET if max_name_chars is None else max_name_chars
     seen = set(skip) if skip else set()
     queue: Deque[int] = deque()
     for root in roots:
@@ -723,8 +776,8 @@ def collect_types(ctx: TypeContext, roots: Iterable[int], *, max_types: int = MA
             queue.append(root)
     types: Dict[int, GoType] = {}
     errors: Dict[int, str] = {}
-    truncated = capped = False
-    steps = work = 0
+    truncated = capped = names_capped = False
+    steps = work = chars = 0
     while queue:
         if len(types) >= max_types:
             truncated = True
@@ -747,11 +800,15 @@ def collect_types(ctx: TypeContext, roots: Iterable[int], *, max_types: int = MA
         if work > budget:
             capped = True
             break
+        chars += _referenced_chars(parsed)
+        if chars > name_budget:
+            names_capped = True
+            break
         for ref in parsed.references:
             if ref and ref not in seen:
                 seen.add(ref)
                 queue.append(ref)
-    return TypeCollection(types, errors, truncated, capped, work)
+    return TypeCollection(types, errors, truncated, capped, work, names_capped, chars)
 
 
 def descriptor_size(parsed: GoType, ptrsize: int, layout: TypeLayout = TypeLayout()) -> int:
@@ -1127,23 +1184,27 @@ def valid_descriptor(ctx: TypeContext, addr: int) -> Optional[GoType]:
 
 def sweep_types(ctx: TypeContext, *, max_types: int = MAX_TYPES,
                 should_cancel: Optional[Callable[[], bool]] = None,
-                known: Optional[AbstractSet[int]] = None, max_members: Optional[int] = None) -> List[int]:
+                known: Optional[AbstractSet[int]] = None, max_members: Optional[int] = None,
+                max_name_chars: Optional[int] = None) -> List[int]:
     """Addresses of every pointer-aligned position of the type region holding a :func:`valid_descriptor`.
 
     The sweep resumes after the fixed header of each descriptor it accepts
     (descriptors do not overlap) and skips ``known`` descriptors the same way.
     Cancellation is polled before every full validation; the members of the
     accepted descriptors count against ``max_members`` (default
-    :func:`member_budget`) and the sweep stops when it is spent.
+    :func:`member_budget`) and their name and tag characters against
+    ``max_name_chars`` (default :data:`NAME_CHAR_BUDGET`), and the sweep
+    stops when either is spent.
     """
     p = ctx.ptrsize
     hdr = header_size(p)
     budget = member_budget(max_types) if max_members is None else max_members
+    name_budget = NAME_CHAR_BUDGET if max_name_chars is None else max_name_chars
     found: List[int] = []
     start = ctx.types_offset + (-(ctx.base + ctx.types_offset)) % p
     offset = start
     end = len(ctx.data) - hdr
-    steps = work = 0
+    steps = work = chars = 0
     while offset <= end and len(found) < max_types:
         steps += 1
         if should_cancel is not None and steps % 65536 == 0 and should_cancel():
@@ -1159,7 +1220,8 @@ def sweep_types(ctx: TypeContext, *, max_types: int = MAX_TYPES,
             if parsed is not None:
                 found.append(addr)
                 work += 1 + _member_count(parsed)
-                if work > budget:
+                chars += _referenced_chars(parsed)
+                if work > budget or chars > name_budget:
                     break
                 offset += hdr
                 continue

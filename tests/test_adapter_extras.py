@@ -273,3 +273,28 @@ def test_bisected_type_definitions_report_each_bad_declaration():
     assert summary.type_failures == 2 and "itab:main.Stringer" in {str(k) for k in bv.user_types}
     with pytest.raises(AnalysisCancelled):
         adapter._define_pieces(bv, ["struct x { int8_t a; };"], "", adapter.ApplySummary(), lambda: True)
+
+
+def test_itab_references_are_cancellable():
+    """An itab can have 65536 slots: its data references count towards the cancellation polls."""
+    from go_recover.core.types import GoItab
+
+    go, bv, meta = _analyzed()
+    itab = GoItab(go.itabs[0], go.types["main.Stringer"], go.types["*main.Point"], 0x1234,
+                  tuple(go.text + 0x10 * (i + 1) for i in range(10_000)))
+    meta = dataclasses.replace(meta, types=(), itabs=(itab,), moduledata=None, pclntab_address=None)
+    added = []
+    bv.add_user_data_ref = lambda source, target: added.append((source, target))
+    polls = []
+
+    def cancel_after_the_first_poll():
+        polls.append(1)
+        return len(polls) > 1
+
+    with pytest.raises(AnalysisCancelled):
+        adapter._apply_runtime_types(bv, meta, None, adapter.ApplySummary(), None, cancel_after_the_first_poll)
+    assert 0 < len(added) < 4096
+    everything = []
+    bv.add_user_data_ref = lambda source, target: everything.append((source, target))
+    adapter._apply_runtime_types(bv, meta, None, adapter.ApplySummary(), None, lambda: False)
+    assert len(everything) == 10_000 and everything[:len(added)] == added

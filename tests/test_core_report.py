@@ -219,3 +219,10 @@ def test_summary_records_decoding_details():
     summary = metadata_summary(analyze_file(synthetic_go("elf", "1.20", split_text=True).data))
     assert summary["pclntab_nfunc"] == 4 and summary["gofunc"] and len(summary["text_sections"]) == 2
     assert summary["decoded"] == ["buildinfo", "functions", "itabs", "pclntab", "types"]
+
+
+def test_package_counts_of_repeated_names():
+    functions = tuple(GoFunction(i, i + 1, name) for i, name in enumerate(
+        ["main.f", "main.f", "pkg/x.(*T).M[go.shape.int]", "pkg/x.(*T).M[go.shape.int]", "main.g", "go:buildid"]))
+    md = metadata_markdown(GoMetadata(go_version="go1.22.0", functions=functions))
+    assert "| main | 3 |" in md and "| pkg/x | 2 |" in md and "| \\(compiler generated\\) | 1 |" in md

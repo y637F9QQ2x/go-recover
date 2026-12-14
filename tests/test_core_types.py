@@ -736,3 +736,159 @@ def test_pointers_into_can_be_cancelled_between_windows():
     with pytest.raises(AnalysisCancelled):
         pointers_into(bytes(8 * 64), 0, 1, 2, window=8, should_cancel=lambda: True)
     assert pointers_into(bytes(8 * 8), 0, 1, 2, window=8, should_cancel=lambda: True) == []  # one window only
+
+
+# --------------------------------------------------------------------------- shared and overlapping member names
+
+
+def _traced(fn, *args, **kwargs):
+    """``(result or raised exception, peak traced bytes)``."""
+    import tracemalloc
+
+    tracemalloc.start()
+    try:
+        try:
+            result = fn(*args, **kwargs)
+        except Exception as exc:  # the caller checks the type
+            result = exc
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    return result, peak
+
+
+def _raw_name(blob, length=60000, *, tag=True):
+    """A varint abi.Name of ``length`` invalid UTF-8 bytes (each decodes to U+FFFD), with an equally long tag."""
+    from gofixtures import uleb
+
+    off = len(blob.buf)
+    blob.buf += bytes([2 if tag else 0]) + uleb(length) + b"\xff" * length
+    if tag:
+        blob.buf += uleb(length) + b"\xfe" * length
+    return off
+
+
+def _long_member_struct(fields, length=60000):
+    """A struct whose ``fields`` fields all point at one long name with a long tag (a crafted binary)."""
+    blob = TypeBlob(BASE)
+    int_t = blob.basic("Int", 8, "int")
+    name = _raw_name(blob, length)
+    pkg = blob.name("main", exported=False)
+    blob.buf += bytes(-len(blob.buf) % 8)
+    fields_at = blob.end
+    blob.buf += struct.pack("<QQQ", BASE + name, int_t, 0) * fields
+    data = blob._common("Struct", 8, "main.S", tflag=4)
+    data += blob._word(BASE + pkg) + blob._word(fields_at) + blob._word(fields) + blob._word(fields)
+    return blob, blob._place(data, "main.S")
+
+
+def _long_member_interface(methods, length=60000):
+    blob = TypeBlob(BASE)
+    int_t = blob.basic("Int", 8, "int")
+    name = _raw_name(blob, length, tag=False)
+    pkg = blob.name("main", exported=False)
+    blob.buf += bytes(-len(blob.buf) % 8)
+    methods_at = blob.end
+    blob.buf += struct.pack("<ii", name, int_t - BASE) * methods
+    data = blob._common("Interface", 16, "interface { M() }", ptrdata=16)
+    data += blob._word(BASE + pkg) + blob._word(methods_at) + blob._word(methods) + blob._word(methods)
+    return blob, blob._place(data, "iface")
+
+
+def _long_member_methods(methods, length=60000):
+    """A named int whose uncommon data lists ``methods`` methods that all share one long name."""
+    blob = TypeBlob(BASE)
+    name = _raw_name(blob, length, tag=False)
+    pkg = blob.name("main", exported=False)
+    data = blob._common("Int", 8, "main.I", tflag=5)  # named, uncommon
+    data += struct.pack("<iHHII", pkg, methods, 0, 16, 0) + struct.pack("<iiii", name, -1, -1, -1) * methods
+    return blob, blob._place(data, "main.I")
+
+
+def test_member_names_shared_by_many_fields_are_decoded_once():
+    from go_recover.core.types import parse_type_at
+
+    for blob, addr, members in ((*_long_member_struct(16), "fields"), (*_long_member_interface(16), "imethods"),
+                                (*_long_member_methods(16), "methods")):
+        ctx = TypeContext(blob.bytes(), BASE, 0, 8, False, TypeLayout(), TEXT)
+        parsed = parse_type_at(ctx, addr)
+        items = getattr(parsed, members)
+        assert len(items) == 16 and len({id(item.name) for item in items}) == 1 and len(items[0].name) == 60000
+    struct_blob, addr = _long_member_struct(16)
+    parsed = parse_type_at(TypeContext(struct_blob.bytes(), BASE, 0, 8, False, TypeLayout(), TEXT), addr)
+    assert len({id(f.tag) for f in parsed.fields}) == 1 and parsed.fields[0].tag == "\N{REPLACEMENT CHARACTER}" * 60000
+
+
+@pytest.mark.parametrize("build, count", [(_long_member_struct, 4096), (_long_member_interface, 1 << 16),
+                                          (_long_member_methods, (1 << 16) - 1)])
+def test_member_arrays_sharing_one_long_name_are_capped(build, count):
+    from go_recover.core.types import parse_type_at, sweep_types, valid_descriptor
+
+    blob, addr = build(count)
+    ctx = TypeContext(blob.bytes(), BASE, 0, 8, False, TypeLayout(), TEXT)
+    started = time.monotonic()
+    error, peak = _traced(parse_type_at, ctx, addr)
+    assert isinstance(error, LimitError) and "member names and tags" in str(error) and peak < 32 << 20
+    fresh = TypeContext(blob.bytes(), BASE, 0, 8, False, TypeLayout(), TEXT)
+    result, peak = _traced(valid_descriptor, fresh, addr)
+    assert result is None and peak < 32 << 20
+    fresh = TypeContext(blob.bytes(), BASE, 0, 8, False, TypeLayout(), TEXT)
+    found, peak = _traced(sweep_types, fresh)
+    assert addr not in found and peak < 32 << 20
+    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+
+
+def test_distinct_overlapping_legacy_names_are_capped_without_the_cache():
+    """Go 1.7-1.16 names have a 2-byte length: every offset into a run of 0xEA bytes is another 60138-byte name."""
+    from go_recover.core.types import parse_type_at
+
+    blob = TypeBlob(BASE, varint_names=False)
+    int_t = blob.basic("Int", 8, "int")
+    pkg = blob.name("main", exported=False)
+    run_at = len(blob.buf)
+    blob.buf += b"\xea" * (2 * 0xEAEA + 4096)
+    blob.buf += bytes(-len(blob.buf) % 8)
+    fields_at = blob.end
+    blob.buf += b"".join(struct.pack("<QQQ", BASE + run_at + i, int_t, 0) for i in range(300))
+    data = blob._common("Struct", 8, "main.S", tflag=4)
+    data += blob._word(BASE + pkg) + blob._word(fields_at) + blob._word(300) + blob._word(300)
+    addr = blob._place(data, "main.S")
+    ctx = TypeContext(blob.bytes(), BASE, 0, 8, False, TypeLayout(varint_names=False), TEXT)
+    error, peak = _traced(parse_type_at, ctx, addr)
+    assert isinstance(error, LimitError) and "member names and tags" in str(error)
+    assert peak < 32 << 20  # 300 distinct names of 2 x 60138 characters would need 70 MiB
+
+
+def _shared_named_fields_blob(structs, fields, name_length):
+    blob = TypeBlob(BASE)
+    int_t = blob.basic("Int", 8, "int")
+    field_name = blob.name("F" * name_length)
+    pkg = blob.name("main", exported=False)
+    blob.buf += bytes(-len(blob.buf) % 8)
+    fields_at = blob.end
+    blob.buf += struct.pack("<QQQ", BASE + field_name, int_t, 0) * fields
+    addrs = []
+    for i in range(structs):
+        data = blob._common("Struct", 8, "main.S", tflag=4)
+        data += blob._word(BASE + pkg) + blob._word(fields_at) + blob._word(fields) + blob._word(fields)
+        addrs.append(blob._place(data, f"main.S{i}"))
+    return blob, addrs
+
+
+def test_shared_member_names_stop_at_the_name_budget(monkeypatch):
+    from go_recover.core import types as module
+    from go_recover.core.types import sweep_types
+
+    blob, addrs = _shared_named_fields_blob(64, 256, 1000)  # 256,010 characters per descriptor
+    ctx = TypeContext(blob.bytes(), BASE, 0, 8, False, TypeLayout(), TEXT)
+    found, peak = _traced(collect_types, ctx, addrs, max_types=1024, max_name_chars=1 << 20)
+    assert found.names_capped and not found.members_capped and not found.truncated
+    assert len(found.types) == 5 and found.name_chars == 5 * 256_010
+    assert len({id(f.name) for t in found.types.values() for f in t.fields}) == 1 and peak < 8 << 20
+    unlimited = collect_types(ctx, addrs, max_types=1024)
+    assert not unlimited.names_capped and len(unlimited.types) == 65 and unlimited.name_chars == 64 * 256_010 + 3
+    monkeypatch.setattr(module, "NAME_CHAR_BUDGET", 1 << 20)  # the default budget is the module constant
+    assert collect_types(ctx, addrs, max_types=1024).types.keys() == found.types.keys()
+    everything = sweep_types(ctx, max_name_chars=1 << 30)
+    few = sweep_types(ctx)
+    assert set(addrs) <= set(everything) and few == everything[:len(few)] and len(few) < len(everything)

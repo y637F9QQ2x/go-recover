@@ -99,7 +99,14 @@ def _type_counts(meta: GoMetadata) -> Tuple[int, int, int]:
 def _packages(meta: GoMetadata) -> List[Tuple[str, int]]:
     version = meta.go_version_tuple
     modern = version is None or version[:2] >= (1, 20)
-    counts = Counter(package_name(f.name, modern=modern) or "(compiler generated)" for f in meta.functions)
+    # one lookup per distinct name: package_name walks a name with type arguments character by character
+    packages: Dict[str, str] = {}
+    counts: Counter = Counter()
+    for f in meta.functions:
+        package = packages.get(f.name)
+        if package is None:
+            package = packages[f.name] = package_name(f.name, modern=modern) or "(compiler generated)"
+        counts[package] += 1
     return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:TOP_PACKAGES]
 
 

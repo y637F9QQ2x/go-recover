@@ -642,6 +642,7 @@ def _apply_runtime_types(bv, meta: GoMetadata, defs: Optional[CDefinitions], sum
         if callable(adder):
             for index, target in enumerate(itab.functions):
                 if target:
+                    typer.tick()  # an itab can have 65536 slots: count each reference like _method_refs does
                     try:
                         adder(itab.address + fun_at + index * p, target)
                     except Exception as exc:

@@ -55,7 +55,8 @@ C_KEYWORDS = frozenset((
 def sanitize_symbol(name: str, max_len: int = MAX_SYMBOL_LEN) -> str:
     """``name`` with control and invisible/bidi characters escaped (``\\xNN``/``\\uNNNN``), truncated."""
     out = []
-    for char in name:
+    # escaping only lengthens the text, so characters past ``max_len + 1`` can never reach the result
+    for char in name[:max(0, max_len) + 1]:
         code = ord(char)
         if code < 0x20 or code == 0x7F:
             out.append(f"\\x{code:02x}")

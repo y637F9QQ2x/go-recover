@@ -143,3 +143,30 @@ def test_qualified_type_names_use_import_paths():
     assert qualified_type_name(ptr, types, depth=17) == "*config.Config"
     assert itab_symbol("*a.T", "io.Reader") == "go:itab.*a.T,io.Reader"
     assert itab_symbol("*a.T", "io.Reader", modern=False) == "go.itab.*a.T,io.Reader"
+
+
+def test_sanitize_symbol_looks_only_at_the_characters_that_can_reach_the_result():
+    import random
+
+    from go_recover.core.names import _INVISIBLE
+
+    def reference(name, max_len):  # escape everything, then truncate
+        out = []
+        for char in name:
+            code = ord(char)
+            if code < 0x20 or code == 0x7F:
+                out.append(f"\\x{code:02x}")
+            elif code in _INVISIBLE or 0xD800 <= code <= 0xDFFF:
+                out.append(f"\\u{code:04x}")
+            else:
+                out.append(char)
+        text = "".join(out)
+        return text[:max(0, max_len - 3)] + "..." if len(text) > max_len else text
+
+    rng = random.Random(5)
+    alphabet = "ab.\n\x00\x7f" + "".join(map(chr, (0x202E, 0x200B, 0xD800, 0x4E16)))
+    for _ in range(3000):
+        name = "".join(rng.choice(alphabet) for _ in range(rng.randrange(0, 40)))
+        max_len = rng.choice((-2, 0, 1, 2, 3, 4, 7, 12, 39, 40, 41, 200))
+        assert sanitize_symbol(name, max_len) == reference(name, max_len), (name, max_len)
+    assert sanitize_symbol("\x01" * (1 << 20), 8) == reference("\x01" * 8, 8)  # not walked whole

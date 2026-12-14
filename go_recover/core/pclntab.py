@@ -77,6 +77,10 @@ MAX_INLINE_ENTRIES = 1 << 14
 MAX_INLINE_DEPTH = 64
 #: Functab values :func:`parse_pclntab` unpacks per ``struct.unpack_from`` call.
 _FUNCTAB_CHUNK = 1 << 16
+#: Smallest budget for the function name bytes one :func:`parse_pclntab` call references in all.  The budget is
+#: the size of the names region but at least this: real entries name distinct, disjoint names in that region,
+#: while a crafted table can point millions of entries at one 64 KiB name.
+_MIN_NAME_BUDGET = 1 << 24
 
 #: ``(addr, size) -> bytes or None``: reads memory outside the pclntab (funcdata lives in rodata).
 MemReader = Callable[[int, int], Optional[bytes]]
@@ -828,12 +832,20 @@ def parse_pclntab_header(data: Buffer, offset: int = 0, *, version: Union[None, 
 
 
 def _name_at(data: Buffer, pos: int, end: int) -> Optional[str]:
+    return _scan_name(data, pos, end)[0]
+
+
+def _scan_name(data: Buffer, pos: int, end: int) -> Tuple[Optional[str], int]:
+    """``(name or None, bytes scanned)`` for the NUL-terminated name at ``data[pos]`` (before ``end``)."""
     if pos < 0 or pos >= end:
-        return None
-    nul = data.find(b"\0", pos, min(end, pos + MAX_NAME_LEN + 1))
-    if nul <= pos:
-        return None
-    return bytes(data[pos:nul]).decode("utf-8", "replace")
+        return None, 0
+    limit = min(end, pos + MAX_NAME_LEN + 1)
+    nul = data.find(b"\0", pos, limit)
+    if nul < 0:
+        return None, limit - pos
+    if nul == pos:
+        return None, 1
+    return bytes(data[pos:nul]).decode("utf-8", "replace"), nul + 1 - pos
 
 
 def _printable(name: str) -> bool:
@@ -916,6 +928,12 @@ def parse_pclntab(data: Buffer, offset: int = 0, version: Union[None, str, PclnV
     per_chunk = max(1, _FUNCTAB_CHUNK // 2)
     values: Tuple[int, ...] = ()
     first = 0
+    # Entries that share a name offset share one decoded name, and the name bytes all entries reference (or scan
+    # for a missing NUL) are charged against a budget: a crafted table can point every entry at one 64 KiB name,
+    # which would otherwise cost 64 KiB of memory per 8-byte functab entry here and in every consumer.
+    name_cache: Dict[int, Optional[str]] = {}
+    name_budget = max(names_end - names_start, _MIN_NAME_BUDGET)
+    name_work = 0
     for index in range(header.nfunc):
         if index - first >= per_chunk or index == 0:
             first = index
@@ -935,7 +953,16 @@ def parse_pclntab(data: Buffer, offset: int = 0, version: Union[None, str, PclnV
         if fields[1] < 0:
             invalid += 1
             continue
-        name = _name_at(data, names_start + fields[1], names_end)
+        name_pos = names_start + fields[1]
+        if name_pos in name_cache:
+            name = name_cache[name_pos]
+            name_work += len(name) if name is not None else 0
+        else:
+            name, scanned = _scan_name(data, name_pos, names_end)
+            name_cache[name_pos] = name
+            name_work += len(name) if name is not None else scanned
+        if name_work > name_budget:
+            raise LimitError(f"pclntab function names exceed {name_budget} bytes", offset)
         if name is None:
             invalid += 1
             continue

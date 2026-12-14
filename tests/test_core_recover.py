@@ -321,3 +321,271 @@ def test_the_go_version_search_can_be_cancelled():
         analyze_image(image, progress=seen.append, should_cancel=should_cancel)
     assert any(entry.name == "_find_build_version" for entry in info.traceback)
     assert analyze_image(image).go_version == "go1.26.1"
+
+
+# ---------------------------------------------------------------------------- hostile inputs: itabs
+
+
+TYPES_AT = 0x460000
+ITABS_AT = 0x900000
+LINKS_AT = 0x1000000  # after the largest itab region of these tests
+TEXT_AT = 0x401000
+
+
+def _big_interface(methods):
+    """An interface with ``methods`` methods (all sharing one name) in a type region at :data:`TYPES_AT`."""
+    from gofixtures import TypeBlob
+
+    blob = TypeBlob(TYPES_AT)
+    int_t = blob.basic("Int", 8, "int")
+    method_name = blob.name("M")
+    pkg = blob.name("main", exported=False)
+    blob.buf += bytes(-len(blob.buf) % 8)
+    methods_at = blob.end
+    blob.buf += struct.pack("<ii", method_name, int_t - TYPES_AT) * methods
+    data = blob._common("Interface", 16, "interface { M() }", ptrdata=16)
+    data += blob._word(TYPES_AT + pkg) + blob._word(methods_at) + blob._word(methods) + blob._word(methods)
+    return blob, blob._place(data, "big"), int_t
+
+
+def _itab(iface, typ, functions):
+    """A 64-bit itab (inter, _type, hash, padding, fun[...])."""
+    return struct.pack("<QQII", iface, typ, 0x1234, 0) + b"".join(struct.pack("<Q", f) for f in functions)
+
+
+def _recover_types_of(image, blob, *, go_version=(1, 20, 0), options=RecoverOptions(scan_types=False),
+                      should_cancel=None, **fields):
+    from go_recover.core.moduledata import ModuleData
+    from go_recover.core.recover import _Context, _recover_types
+
+    md = ModuleData(0, 0x700000, "go1.20", 8, False, 0, text=TEXT_AT, types=blob.base, etypes=blob.end, **fields)
+    ctx = _Context(None, should_cancel)
+    _types, itabs, _layout, _scan = _recover_types(image, md, PclnVersion.V120, go_version, options, ctx, None,
+                                                    None, None)
+    return itabs, ctx.all_warnings()
+
+
+def test_repeated_itablinks_entries_decode_their_itab_once():
+    from go_recover.core.moduledata import GoSlice
+
+    blob, iface, int_t = _big_interface(1 << 16)
+    itab = _itab(iface, int_t, [TEXT_AT + 0x10] * (1 << 16))
+    links = struct.pack("<Q", ITABS_AT) * 4096  # 32 KiB of itablinks: 4096 x 512 KiB of slots without the dedup
+    image = MemoryImage([Region(TYPES_AT, blob.bytes()), Region(ITABS_AT, itab), Region(LINKS_AT, links)])
+    started = time.monotonic()
+    itabs, warnings = _recover_types_of(image, blob, itablinks=GoSlice(LINKS_AT, 4096, 4096))
+    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    assert len(itabs) == 1 and itabs[0].functions == (TEXT_AT + 0x10,) * (1 << 16)
+    assert not any("itab decoding stopped" in w for w in warnings)
+
+
+def test_overlapping_itabs_stop_at_the_slot_budget():
+    from go_recover.core.moduledata import GoSlice
+    from go_recover.core.recover import MAX_ITAB_SLOTS
+    from go_recover.core.types import member_budget
+
+    blob, iface, _int_t = _big_interface(1 << 16)
+    count = 4096
+    region = struct.pack("<Q", iface) * (count + (1 << 16) + 8)  # every word points at the interface
+    links = b"".join(struct.pack("<Q", ITABS_AT + 8 * i) for i in range(count))  # 4096 itabs 8 bytes apart
+    image = MemoryImage([Region(TYPES_AT, blob.bytes()), Region(ITABS_AT, region), Region(LINKS_AT, links)])
+    options = RecoverOptions(scan_types=False, max_types=1000)
+    budget = min(member_budget(options.max_types), MAX_ITAB_SLOTS)
+    started = time.monotonic()
+    itabs, warnings = _recover_types_of(image, blob, options=options, itablinks=GoSlice(LINKS_AT, count, count))
+    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    assert sum(len(i.functions) for i in itabs) <= budget and len(itabs) == budget >> 16
+    assert f"itab decoding stopped after {len(itabs)} itabs ({budget} method slots)" in warnings
+
+
+def test_go127_itabs_whose_type_does_not_implement_have_one_slot():
+    from go_recover.core.moduledata import GoSlice
+
+    blob, iface, int_t = _big_interface(1 << 16)
+    itabs = _itab(iface, int_t, [0]) * 200  # fun[0] == 0: abi.ITab.Size is one slot
+    image = MemoryImage([Region(TYPES_AT, blob.bytes()), Region(ITABS_AT, itabs),
+                         Region(LINKS_AT, struct.pack("<i", iface - TYPES_AT))])
+    started = time.monotonic()
+    found, _warnings = _recover_types_of(image, blob, go_version=(1, 27, 0), typelinks=GoSlice(LINKS_AT, 1, 1),
+                                         typedesclen=8, itaboffset=ITABS_AT - TYPES_AT, itabsize=len(itabs))
+    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    assert [i.address for i in found] == [ITABS_AT + 32 * k for k in range(200)]
+    assert all(i.interface == iface and i.functions == (0,) for i in found)
+
+
+def test_itab_decoding_polls_for_cancellation(monkeypatch):
+    from go_recover.core import recover
+    from go_recover.core.moduledata import GoSlice
+
+    blob, iface, int_t = _big_interface(1 << 16)
+    itab = _itab(iface, int_t, [TEXT_AT] * (1 << 16))
+    links = struct.pack("<QQ", ITABS_AT, ITABS_AT + len(itab))
+    image = MemoryImage([Region(TYPES_AT, blob.bytes()), Region(ITABS_AT, itab + itab), Region(LINKS_AT, links)])
+    decoded = []
+    original = recover.parse_itab
+
+    def counting(*args, **kwargs):  # the caller asks to stop as soon as the first itab is looked at
+        decoded.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(recover, "parse_itab", counting)
+    with pytest.raises(AnalysisCancelled) as info:
+        _recover_types_of(image, blob, should_cancel=lambda: bool(decoded), itablinks=GoSlice(LINKS_AT, 2, 2))
+    assert any(entry.name == "_decode_itabs" for entry in info.traceback) and len(decoded) == 1
+
+
+def test_the_name_budget_of_type_recovery_is_reported(monkeypatch):
+    from go_recover.core import recover
+
+    everything = analyze_file(synthetic_go("elf", "1.20").data)
+    monkeypatch.setattr(recover, "NAME_CHAR_BUDGET", 10)
+    meta = analyze_file(synthetic_go("elf", "1.20").data)
+    assert "type recovery stopped after decoding 10 characters of names and tags" in meta.warnings
+    assert 0 < len(meta.types) < len(everything.types) and len(meta.functions) == 4
+
+
+# ---------------------------------------------------------------------------- hostile inputs: section hints
+
+
+def _old_hint_runs(image, hints, suffixes, ctx=None, *, per_run=False):
+    """The hint lookup before the cap: a new join of the whole run for every hinted section (the reference)."""
+    found = []
+    for hint in hints:
+        if hint.name.endswith(tuple(suffixes)) and image.contains(hint.start):
+            data, offset = image.contiguous(hint.start)
+            found.append((hint.start, data, offset))
+    return found
+
+
+def _traced(fn, *args, **kwargs):
+    import tracemalloc
+
+    tracemalloc.start()
+    try:
+        result = fn(*args, **kwargs)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    return result, peak
+
+
+def test_many_hinted_sections_in_one_run_share_its_one_copy():
+    run_at = 0x400000
+    image = MemoryImage([Region(run_at, bytes(1 << 20)), Region(run_at + (1 << 20), bytes(1 << 20))])
+    hints = [SectionHint(f"s{i}.gopclntab", run_at + 64 * i, run_at + 64 * i + 64) for i in range(2000)]
+    hints += [SectionHint(f"s{i}.go.buildinfo", run_at + 96 * i, run_at + 96 * i + 32) for i in range(2000)]
+    _plain, baseline = _traced(analyze_image, image)
+    started = time.monotonic()
+    meta, peak = _traced(analyze_image, image, sections=hints)
+    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    assert peak < baseline + (1 << 20)  # the hints add no copy of the 2 MiB run; each one joined it again before
+    ignored = [w for w in meta.warnings if "more sections named like Go tables were ignored" in w]
+    assert ignored == [f"{2000 - 16} more sections named like Go tables were ignored"]
+    assert sum("named like a pclntab is not one" in w for w in meta.warnings) == 16
+
+
+def test_hint_lookups_return_the_analysis_copy_of_each_run():
+    from go_recover.core.recover import _Context, _hint_runs
+
+    image = MemoryImage([Region(0x1000, b"a" * 64), Region(0x1040, b"b" * 64), Region(0x3000, b"c" * 64)])
+    ctx = _Context(None, None)
+    runs = ctx.runs(image)
+    hints = [SectionHint(".gopclntab", 0x1050, 0x1060), SectionHint("x.gopclntab", 0x1010, 0x1020),
+             SectionHint("y.gopclntab", 0x3008, 0x3010), SectionHint("z.gopclntab", 0x1050, 0x1060),
+             SectionHint("unmapped.gopclntab", 0x2000, 0x2010), SectionHint(".text", 0x1000, 0x1010)]
+    found = _hint_runs(image, hints, ("gopclntab",), ctx)
+    assert [(addr, offset) for addr, _data, offset in found] == [(0x1050, 0x50), (0x1010, 0x10), (0x3008, 8)]
+    assert found[0][1] is runs[0].data and found[1][1] is runs[0].data and found[2][1] is runs[1].data
+    assert [(a, bytes(d), o) for a, d, o in found] == [(a, bytes(d), o) for a, d, o in _old_hint_runs(
+        image, hints[:3], ("gopclntab",))]
+    per_run = _hint_runs(image, hints, ("gopclntab",), ctx, per_run=True)
+    assert [(addr, offset) for addr, _data, offset in per_run] == [(0x1010, 0x10), (0x3008, 8)]
+    assert ctx.warnings == []
+
+
+def _crafted_elf(size, hints):
+    """An ELF with two adjacent sections that map the same file bytes, plus ``hints`` NOBITS headers that all
+    share the name ``x.gopclntab`` and lie inside them (64 bytes of header each)."""
+    names = b"\0.a\0.b\0x.gopclntab\0.shstrtab\0"
+    data_off = 64
+    strtab_off = data_off + size
+    shoff = strtab_off + len(names) + (-(strtab_off + len(names)) % 8)
+    count = 2 + hints + 2
+
+    def header(name, sh_type, flags, addr, offset, length):
+        return struct.pack("<IIQQQQIIQQ", name, sh_type, flags, addr, offset, length, 0, 0, 16, 0)
+
+    out = bytearray(b"\x7fELF\x02\x01\x01\x00" + bytes(8))
+    out += struct.pack("<HHIQQQIHHHHHH", 2, 62, 1, 0x400000, 0, shoff, 0, 64, 56, 0, 64, count, count - 1)
+    out += bytes(size) + names + bytes(shoff - strtab_off - len(names))
+    entries = [bytes(64), header(1, 1, 2, 0x400000, data_off, size), header(4, 1, 2, 0x400000 + size, data_off, size)]
+    entries += [header(7, 8, 2, 0x400000 + 64 * i, data_off, 64) for i in range(hints)]
+    entries.append(header(19, 3, 0, 0, strtab_off, len(names)))
+    return bytes(out + b"".join(entries))
+
+
+def test_a_crafted_file_with_many_hinted_sections_stays_small():
+    data = _crafted_elf(1 << 19, 4096)
+    started = time.monotonic()
+    meta, peak = _traced(analyze_file, data)
+    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    assert meta.pclntab_address is None
+    assert f"{4096 - 16} more sections named like Go tables were ignored" in meta.warnings
+    assert peak < 8 * len(data)  # each hint joined the 1 MiB run again before
+
+
+def test_hints_in_runs_of_several_regions_still_find_the_tables():
+    go = synthetic_go("elf", "1.20")
+    regions = []
+    for s in go.sections:  # split every section in two adjacent regions
+        half = len(s.data) // 2
+        regions += [Region(s.addr, s.data[:half], writable="w" in s.flags, executable="x" in s.flags),
+                    Region(s.addr + half, s.data[half:], writable="w" in s.flags, executable="x" in s.flags)]
+    image = MemoryImage(regions)
+    hints = [SectionHint("a.gopclntab", go.pclntab + 8, go.pclntab + 16),
+             SectionHint(".gopclntab", go.pclntab, go.pclntab + 16),
+             SectionHint("x.go.buildinfo", go.buildinfo + 0x40, go.buildinfo + 0x60),
+             SectionHint(".go.buildinfo", go.buildinfo, go.buildinfo + 0x20)]
+    meta = analyze_image(image, sections=hints)
+    assert meta.pclntab_address == go.pclntab and len(meta.functions) == 4
+    assert meta.buildinfo_address == go.buildinfo and meta.buildinfo.module_path == "example.com/hello"
+    assert any("section at" in w and "named like a pclntab" in w for w in meta.warnings)
+
+
+def test_type_candidates_from_data_and_code_references_poll_for_cancellation(monkeypatch):
+    """Up to a million candidates are validated one by one: cancellation is polled every 256 of them."""
+    from go_recover.core import recover
+    from go_recover.core.moduledata import ModuleData
+    from go_recover.core.recover import _Context, _extra_candidates
+    from go_recover.core.types import TypeContext, TypeLayout
+    from gofixtures import TypeBlob, sample_types
+
+    blob = TypeBlob(TYPES_AT)
+    types = sample_types(blob)
+    image = MemoryImage([Region(TYPES_AT, blob.bytes()), Region(0x500000, bytes(64))])
+    md = ModuleData(0, 0x700000, "go1.20", 8, False, 0, text=TEXT_AT, types=blob.base, etypes=blob.end)
+    tctx = TypeContext(blob.bytes(), blob.base, 0, 8, False, TypeLayout(), TEXT_AT)
+    options = RecoverOptions(scan_types=True)
+    stop = []
+    candidates = [types["int"]] * 300
+
+    def roots(lo, hi):
+        for addr in candidates:
+            stop.append(1)
+            yield addr
+
+    with pytest.raises(AnalysisCancelled):
+        _extra_candidates(image, tctx, md, options, roots, _Context(None, lambda: len(stop) > 1))
+    assert len(stop) == 256  # stopped at the first poll after the first root
+    stop.clear()
+
+    def pointers(*args, **kwargs):  # every data word points at a descriptor
+        stop.append(1)
+        return list(candidates)
+
+    monkeypatch.setattr(recover, "pointers_into", pointers)
+    with pytest.raises(AnalysisCancelled):
+        _extra_candidates(image, tctx, md, options, None, _Context(None, lambda: bool(stop)))
+    stop.clear()
+    found = _extra_candidates(image, tctx, md, options, roots, _Context(None, lambda: False))
+    assert types["int"] in found and len(stop) == 301

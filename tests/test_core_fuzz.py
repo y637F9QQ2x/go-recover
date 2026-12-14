@@ -373,3 +373,198 @@ def test_fuzz_forced_pclntab_layouts(rng_factory):
         blob = mutate(rng, seed)
         version = rng.choice(("1.2", "1.16", "1.18", "1.20"))
         deterministic(parse_pclntab, blob, 0, version, big_endian=rng.random() < 0.5, text_start=0x401000)
+
+
+# --------------------------------------------------------------------------- hostile shapes: names, itabs, hints
+
+
+#: Every this many iterations, the call runs under ``tracemalloc`` (which makes it several times slower).
+TRACE_EVERY = 8
+
+
+def traced_outcome(fn, *args, **kwargs):
+    """``(outcome(fn, ...), peak traced bytes)``."""
+    import tracemalloc
+
+    tracemalloc.start()
+    try:
+        result = outcome(fn, *args, **kwargs)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    return result, peak
+
+
+def hostile_pclntab(rng: random.Random) -> bytes:
+    """A Go 1.2-layout table (32-bit) whose entries share or overlap long names (seeds amplification)."""
+    n = rng.randrange(1, 2049)
+    name_len = rng.choice((rng.randrange(1, 64), rng.randrange(1, 1 << 16), 1 << 16, (1 << 16) + 8))
+    shared_func = rng.random() < 0.5
+    records = 1 if shared_func else n
+    record = struct.Struct("<IiiIIIIII")
+    funcs_at = 12 + (2 * n + 1) * 4 + 4
+    filetab = funcs_at + records * record.size
+    names_at = filetab + 4
+    shared_name = rng.random() < 0.5
+    blob = bytearray(struct.pack("<IBBBBI", 0xFFFFFFFB, 0, 0, 1, 4, n))
+    for i in range(n):
+        func = funcs_at + (0 if shared_func else (i if rng.random() < 0.9 else rng.randrange(records)) * record.size)
+        blob += struct.pack("<II", 0x1000, func)
+    blob += struct.pack("<II", 0x1010, filetab)
+    for _ in range(records):
+        offset = 0 if shared_name else rng.randrange(name_len)
+        blob += record.pack(0x1000, names_at + offset, 0, 0, 0, 0, 0, 0, 0)
+    blob += struct.pack("<I", 1) + b"N" * name_len + (b"\0" if rng.random() < 0.8 else b"")
+    if rng.random() < 0.2:
+        del blob[rng.randrange(len(blob)):]
+    if rng.random() < 0.3:
+        return mutate(rng, bytes(blob))
+    return bytes(blob)
+
+
+def test_fuzz_shared_and_overlapping_function_names(rng_factory, monkeypatch):
+    from go_recover.core import pclntab as module
+
+    monkeypatch.setattr(module, "_MIN_NAME_BUDGET", 1 << 20)  # the same rule, with a floor that keeps this fast
+    rng = rng_factory()
+    for index in range(ITERATIONS):
+        data = hostile_pclntab(rng)
+        if index % TRACE_EVERY == 0:
+            (kind, tab), peak = traced_outcome(parse_pclntab, data, 0)
+            assert peak < max(4 * len(data), 32 << 20)
+        else:
+            kind, tab = outcome(parse_pclntab, data, 0)
+        if kind == "ok":  # the names all entries reference stay within the budget
+            assert sum(len(e.name) for e in tab.func_entries) <= max(len(data), 1 << 20)
+
+
+def long_name_types():
+    """Descriptors whose fields, interface methods and methods all share long names (and a long tag)."""
+    blob = TypeBlob(0x460000)
+    int_t = blob.basic("Int", 8, "int")
+    long_name = blob.name("L" * 4096, tag="t" * 4096)
+    method = blob.name("M" * 2048)
+    pkg = blob.name("main", exported=False)
+    blob.buf += bytes(-len(blob.buf) % 8)
+    fields_at = blob.end
+    blob.buf += struct.pack("<QQQ", blob.base + long_name, int_t, 0) * 64
+    imethods_at = blob.end
+    blob.buf += struct.pack("<ii", method, int_t - blob.base) * 64
+    types = {"int": int_t}
+    data = blob._common("Struct", 8, "main.S", tflag=4)
+    data += blob._word(blob.base + pkg) + blob._word(fields_at) + blob._word(64) + blob._word(64)
+    types["main.S"] = blob._place(data, "main.S")
+    data = blob._common("Interface", 16, "main.I", ptrdata=16)
+    data += blob._word(blob.base + pkg) + blob._word(imethods_at) + blob._word(64) + blob._word(64)
+    types["main.I"] = blob._place(data, "main.I")
+    data = blob._common("Int", 8, "main.N", tflag=5)
+    data += struct.pack("<iHHII", pkg, 64, 0, 16, 0) + struct.pack("<iiii", method, -1, -1, -1) * 64
+    types["main.N"] = blob._place(data, "main.N")
+    return blob, types
+
+
+def test_fuzz_types_with_long_shared_names(rng_factory):
+    rng = rng_factory()
+    blob, types = long_name_types()
+    seed = blob.bytes()
+    for index in range(ITERATIONS):
+        data = mutate(rng, seed)
+        ctx = TypeContext(data, blob.base, 0, 8, False, TypeLayout(varint_names=rng.random() < 0.9), 0x401000)
+        addr = rng.choice(list(types.values()) + [blob.base + rng.randrange(-8, len(data) + 8)])
+        if index % TRACE_EVERY == 0:
+            _result, peak = traced_outcome(parse_type_at, ctx, addr)
+            assert peak < 32 << 20
+        else:
+            outcome(parse_type_at, ctx, addr)
+        if rng.random() < 0.25:
+            found = collect_types(ctx, list(types.values()), max_types=64)
+            assert len(found.types) <= 64
+
+
+def _sections_image(go, patch=None):
+    regions = []
+    for s in go.sections:
+        data = patch(s) if patch is not None else s.data
+        regions.append(Region(s.addr, data, writable="w" in s.flags, executable="x" in s.flags))
+    return regions
+
+
+def test_fuzz_itab_tables(rng_factory):
+    from go_recover.core.recover import MAX_ITAB_SLOTS, RecoverOptions
+    from go_recover.core.types import member_budget
+
+    rng = rng_factory()
+    go = synthetic_go("elf", "1.20")
+    md = analyze_image(MemoryImage(_sections_image(go))).moduledata
+    data_section = next(s for s in go.sections if s.addr <= go.moduledata < s.addr + len(s.data))
+    slice_at = bytes(data_section.data).index(struct.pack("<QQQ", md.itablinks.ptr, 1, 1))
+    rodata = next(s for s in go.sections if s.addr == go.types_base)
+    itab = go.itabs[0]
+    links_at = 0x7000000
+    options = RecoverOptions(functions=False, buildinfo=False, max_types=rng.choice((64, 1000)))
+    budget = min(member_budget(options.max_types), MAX_ITAB_SLOTS)
+    for _ in range(ITERATIONS):
+        count = rng.randrange(0, 4097)
+        targets = [itab, itab + 8 * rng.randrange(-4, 8), rng.randrange(go.types_base, go.types_base + 0x800),
+                   rng.getrandbits(64)]
+        links = b"".join(struct.pack("<Q", rng.choice(targets) if rng.random() < 0.3 else itab) for _ in range(count))
+        claimed = rng.choice((count, count + rng.randrange(1, 64), 1 << 20, (1 << 40) + 3))
+
+        def patch(section, claimed=claimed):
+            if section is data_section:
+                raw = bytearray(section.data)
+                struct.pack_into("<QQQ", raw, slice_at, links_at, claimed, claimed)
+                return bytes(raw)
+            if section is rodata and rng.random() < 0.5:
+                raw = bytearray(section.data)
+                at = itab - rodata.addr + rng.randrange(-16, 32)
+                raw[at:at + 64] = mutate(rng, bytes(raw[at:at + 64]))[:64].ljust(64, b"\0")
+                return bytes(raw)
+            return section.data
+
+        image = MemoryImage(_sections_image(go, patch) + [Region(links_at, links)])
+        meta = analyze_image(image, options=options)  # only AnalysisCancelled may leave it
+        assert sum(len(i.functions) for i in meta.itabs) <= budget
+        assert len({i.address for i in meta.itabs}) == len(meta.itabs)  # each itab is decoded once
+
+
+def test_fuzz_section_hints_against_the_one_join_per_hint_lookup(rng_factory, monkeypatch):
+    from go_recover.core import recover
+    from go_recover.core.recover import RecoverOptions, SectionHint
+
+    def old_hint_runs(image, hints, suffixes, ctx=None, *, per_run=False):  # the lookup before the cap
+        found = []
+        for hint in hints:
+            if hint.name.endswith(tuple(suffixes)) and image.contains(hint.start):
+                data, offset = image.contiguous(hint.start)
+                found.append((hint.start, data, offset))
+        return found
+
+    rng = rng_factory()
+    samples = [synthetic_go("elf", "1.20"), synthetic_go("macho", "1.18"), synthetic_go("elf", "1.2", ptrsize=4)]
+    names = (".gopclntab", "x.gopclntab", ".go.buildinfo", "__go_buildinfo", ".text")
+    options = RecoverOptions(functions=False, types=False)
+    new_hint_runs = recover._hint_runs
+    for _ in range(ITERATIONS):
+        go = rng.choice(samples)
+        regions = []
+        for s in go.sections:
+            cut = rng.randrange(1, len(s.data)) if len(s.data) > 1 and rng.random() < 0.7 else len(s.data)
+            regions.append(Region(s.addr, s.data[:cut], writable="w" in s.flags, executable="x" in s.flags))
+            if cut < len(s.data):
+                regions.append(Region(s.addr + cut, s.data[cut:], writable="w" in s.flags,
+                                      executable="x" in s.flags))
+        image = MemoryImage(regions, ptrsize=4 if go.version == "1.2" else 8)
+        places = [go.pclntab, go.buildinfo, go.types_base, go.text, 0x10] + [s.addr + len(s.data) for s in go.sections]
+        hints = []
+        for _ in range(rng.randrange(0, 12)):
+            start = rng.choice(places) + rng.choice((0, 0, rng.randrange(-16, 64)))
+            hints.append(SectionHint(rng.choice(names), start, start + 16))
+        if rng.random() < 0.3:
+            hints += hints[:rng.randrange(len(hints) + 1)]  # duplicates
+        monkeypatch.setattr(recover, "_hint_runs", new_hint_runs)
+        got = analyze_image(image, sections=hints, options=options)
+        assert len({h.start for h in hints}) > 16 or not any("more sections named like" in w for w in got.warnings)
+        monkeypatch.setattr(recover, "_hint_runs", old_hint_runs)
+        want = analyze_image(image, sections=hints, options=options)
+        assert (got.pclntab_address, got.buildinfo_address) == (want.pclntab_address, want.buildinfo_address)
