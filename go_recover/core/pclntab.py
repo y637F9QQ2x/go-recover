@@ -383,6 +383,11 @@ class PclnTab:
         :class:`LimitError`.  That outcome does not depend on the function
         entry, so it is remembered per table: functions that share one
         hostile table pay for decoding it once.
+
+        A function of unknown (zero) size keeps the global cap, so the pairs
+        decoded for such functions are charged against one budget for the
+        whole pclntab (the larger of its size and the global cap): many zero-size
+        entries that share one long table cannot each decode it in full.
         """
         if table_offset == 0:
             return []
@@ -395,12 +400,21 @@ class PclnTab:
         if known is not None:
             message, offset = known  # type: ignore[misc]
             raise LimitError(message, offset)
+        if size == 0:
+            budget = max(len(self.data), MAX_PCVALUE_ENTRIES)
+            spent = self._cache.get("pcvalue-unsized-pairs", 0)
+            if spent >= budget:  # type: ignore[operator]
+                raise LimitError(f"pc-value tables of zero-size functions exceed {budget} pairs in total",
+                                 start + table_offset)
         try:
-            return decode_pcvalue(self.data, start + table_offset, quantum=quantum, start_pc=entry.pc, limit=end,
-                                  max_entries=max_entries)
+            pairs = decode_pcvalue(self.data, start + table_offset, quantum=quantum, start_pc=entry.pc, limit=end,
+                                   max_entries=max_entries)
         except LimitError as exc:
             self._cache[key] = (exc.message, exc.offset)
             raise
+        if size == 0:
+            self._cache["pcvalue-unsized-pairs"] = spent + len(pairs)  # type: ignore[operator]
+        return pairs
 
     def line_table(self, entry: FuncEntry) -> List[Tuple[int, int]]:
         return self.decode_table(entry, entry.pcln)

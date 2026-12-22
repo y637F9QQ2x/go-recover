@@ -409,22 +409,26 @@ def build_c_definitions(types: Mapping[int, GoType], ptrsize: int = 8, *, quoted
                    key=lambda t: (t.name, t.address))
     selected: List[GoType] = []
     chosen: Set[int] = set()
+    rejected: Set[int] = set()  # skipped once: a struct queued again by another field is not listed again
     queue = deque(named)
     steps = 0
     while queue:
         _poll(should_cancel, steps)
         steps += 1
         t = queue.popleft()
-        if t.address in chosen:
+        if t.address in chosen or t.address in rejected:
             continue
         if len(selected) >= max_structs:
-            skipped.append((t.address, "struct limit reached"))
-            continue
-        if t.size > MAX_STRUCT_SIZE or len(t.fields) > MAX_MEMBERS:
-            skipped.append((t.address, "struct too large"))
-            continue
-        if t.size == 0:
-            skipped.append((t.address, "empty struct"))
+            reason = "struct limit reached"
+        elif t.size > MAX_STRUCT_SIZE or len(t.fields) > MAX_MEMBERS:
+            reason = "struct too large"
+        elif t.size == 0:
+            reason = "empty struct"
+        else:
+            reason = ""
+        if reason:
+            rejected.add(t.address)
+            skipped.append((t.address, reason))
             continue
         chosen.add(t.address)
         selected.append(t)

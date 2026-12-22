@@ -171,3 +171,44 @@ def test_no_invisible_or_bidi_characters_in_sources(path):
     text = path.read_text(encoding="utf-8")
     bad = [(i, hex(ord(c))) for i, c in enumerate(text) if unicodedata.category(c) == "Cf"]
     assert not bad, bad
+
+
+CLOCKS = {"monotonic", "perf_counter", "process_time", "time", "monotonic_ns", "perf_counter_ns", "process_time_ns"}
+
+
+def _reads_a_clock(node):
+    return any(isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr in CLOCKS
+               and isinstance(sub.func.value, ast.Name) and sub.func.value.id == "time" for sub in ast.walk(node))
+
+
+def _ungated_clock_comparisons(tree):
+    found = []
+
+    def visit(node, gated):
+        if isinstance(node, ast.If) and "GO_RECOVER_PERF" in ast.dump(node.test):
+            for child in node.body:
+                visit(child, True)
+            for child in node.orelse:
+                visit(child, gated)
+            return
+        if isinstance(node, ast.Compare) and not gated and _reads_a_clock(node):
+            found.append(node.lineno)
+        for child in ast.iter_child_nodes(node):
+            visit(child, gated)
+
+    visit(tree, False)
+    return found
+
+
+@pytest.mark.parametrize("path", TESTS, ids=lambda p: str(p.relative_to(ROOT)))
+def test_clock_comparisons_in_tests_are_gated_behind_go_recover_perf(path):
+    """No elapsed-time assertion runs in the default suite: every clock comparison sits under GO_RECOVER_PERF."""
+    assert _ungated_clock_comparisons(parse(path)) == []
+
+
+def test_the_clock_gate_check_finds_an_ungated_comparison():
+    ungated = ast.parse("import time\nstarted = time.monotonic()\nassert time.monotonic() - started < 30\n")
+    gated = ast.parse("import os, time\nstarted = time.monotonic()\n"
+                      "if os.environ.get('GO_RECOVER_PERF'):\n    assert time.monotonic() - started < 30\n")
+    assert _ungated_clock_comparisons(ungated) == [3]
+    assert _ungated_clock_comparisons(gated) == []

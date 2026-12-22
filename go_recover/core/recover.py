@@ -26,13 +26,14 @@ Without a build info header the Go version is taken from the
 from __future__ import annotations
 
 import bisect
+import dataclasses
 import re
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import (Callable, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple)
 
 from .arch import Arch
-from .binfmt import find_go_section, parse_container
+from .binfmt import find_go_section, looks_like_container, parse_container
 from .buildinfo import (GO_VERSION_PATTERN, BuildInfo, buildinfo_from_strings, find_buildinfo, find_modinfo,
                         parse_buildinfo, parse_go_version)
 from .errors import AnalysisCancelled, ParseError
@@ -43,7 +44,7 @@ from .pclntab import PclnHeader, PclnTab, PclnVersion, iter_pclntab_candidates, 
     parse_pclntab_header
 from .types import (MAX_TYPES, NAME_CHAR_BUDGET, GoItab, GoType, Kind, TypeContext, TypeLayout, collect_types,
                     detect_map_layout, detect_type_layout, member_budget, parse_itab, parse_typelinks, pointers_into,
-                    sweep_types, valid_descriptor, walk_itabs, walk_types)
+                    sweep_type_region, valid_descriptor, walk_itabs, walk_types)
 from .types import _claimed_members, _crossed
 
 __all__ = [
@@ -375,6 +376,7 @@ def _find_build_version(image: MemoryImage, ctx: _Context) -> Optional[Tuple[str
         for match in _version_matches(region.data, ctx.check):
             candidates += 1
             if candidates > MAX_VERSION_CANDIDATES:
+                ctx.warn(f"Go version string search stopped after {MAX_VERSION_CANDIDATES} candidates")
                 return None
             ctx.step("Searching for the Go version string")
             addr = region.start + match.start()
@@ -755,9 +757,13 @@ def _itab_hash_layout(image: MemoryImage, layout: TypeLayout, itab_addrs: Sequen
 def _extra_candidates(image: MemoryImage, tctx: TypeContext, md: ModuleData, options: RecoverOptions,
                       type_roots: Optional[TypeRootsFunc], ctx: _Context) -> List[int]:
     """Type descriptors not reachable from typelinks/itabs: region sweep, data pointers, caller roots."""
-    found: Set[int] = set(sweep_types(tctx, max_types=options.max_types, should_cancel=ctx.should_cancel))
+    swept, sweep_capped = sweep_type_region(tctx, max_types=options.max_types, should_cancel=ctx.should_cancel)
+    if sweep_capped:
+        ctx.warn(f"the type region sweep stopped after {len(swept)} descriptors; at least {len(swept)} were found "
+                 "and more may follow")
+    found: Set[int] = set(swept)
     lo, hi = md.types, md.etypes
-    checked = work = 0
+    checked = work = scans_capped = 0
 
     def costly(addr: int) -> None:
         """Poll also by claimed work: a candidate can decode 65535 members before it fails."""
@@ -776,8 +782,12 @@ def _extra_candidates(image: MemoryImage, tctx: TypeContext, md: ModuleData, opt
             if end - start < md.ptrsize:
                 continue
             chunk = view[start - region.start:end - region.start]  # a view, not a copy of the region
-            for addr in pointers_into(chunk, start, lo, hi, ptrsize=md.ptrsize, big_endian=md.big_endian,
-                                      should_cancel=ctx.should_cancel):
+            pointers = pointers_into(chunk, start, lo, hi, ptrsize=md.ptrsize, big_endian=md.big_endian,
+                                     limit=MAX_TYPES + 1, should_cancel=ctx.should_cancel)
+            if len(pointers) > MAX_TYPES:  # one more than the cap tells that the cap dropped some
+                scans_capped += 1
+                pointers = pointers[:MAX_TYPES]
+            for addr in pointers:
                 checked += 1
                 if checked % _CANDIDATE_STEP == 0:
                     ctx.check()
@@ -785,6 +795,9 @@ def _extra_candidates(image: MemoryImage, tctx: TypeContext, md: ModuleData, opt
                     costly(addr)
                     if valid_descriptor(tctx, addr) is not None:
                         found.add(addr)
+    if scans_capped:
+        ctx.warn(f"the data pointer scan stopped at {MAX_TYPES} distinct pointers into the type region in "
+                 f"{scans_capped} data ranges; the pointers past that cap were not checked")
     if type_roots is not None:
         extra = 0
         try:
@@ -856,6 +869,8 @@ def _recover_types(image: MemoryImage, md: ModuleData, version: PclnVersion,
                     continue
     if options.itabs and md.itablinks is not None and md.itablinks.len:
         count = min(md.itablinks.len, MAX_ITABS)
+        if md.itablinks.len > count:
+            ctx.warn(f"moduledata.itablinks claims {md.itablinks.len} entries; only the first {count} are used")
         raw = image.try_read(md.itablinks.ptr, count * md.ptrsize)
         if raw is None:
             ctx.warn("itablinks are not mapped")
@@ -892,6 +907,9 @@ def _recover_types(image: MemoryImage, md: ModuleData, version: PclnVersion,
     truncated = collection.truncated
     capped = collection.members_capped
     names_capped = collection.names_capped
+    # ``errors`` keeps at most MAX_ERRORS entries per collection: past that only a lower bound is known
+    failures = collection.failures
+    errors_capped = collection.failures > len(collection.errors)
     from_scan = 0
     remaining = [addr for addr in extra if addr not in types]
     if remaining and not truncated and not capped and not names_capped:
@@ -904,10 +922,14 @@ def _recover_types(image: MemoryImage, md: ModuleData, version: PclnVersion,
         types.update(more.types)
         for addr, text in more.errors.items():
             errors.setdefault(addr, text)
+        failures = max(failures, more.failures)
+        errors_capped = errors_capped or more.failures > len(more.errors)
         truncated = more.truncated
         capped = more.members_capped
         names_capped = more.names_capped
-    if errors:
+    if errors_capped:
+        ctx.warn(f"at least {max(failures, len(errors))} type descriptors could not be decoded")
+    elif errors:
         ctx.warn(f"{len(errors)} type descriptors could not be decoded")
     if truncated:
         ctx.warn(f"type recovery stopped at {options.max_types} types (setting go_recover.maxTypes)")
@@ -932,7 +954,7 @@ def _decode_itabs(image: MemoryImage, itab_addrs: Sequence[int], types: Mapping[
     """
     slot_budget = min(member_budget(options.max_types), MAX_ITAB_SLOTS)
     itabs: List[GoItab] = []
-    slots = 0
+    slots = unreadable = 0
     for index, addr in enumerate(itab_addrs):
         if index % 1024 == 0:
             ctx.check()
@@ -943,6 +965,7 @@ def _decode_itabs(image: MemoryImage, itab_addrs: Sequence[int], types: Mapping[
             if count and parse_itab(image, addr, nmethods=1, layout=layout).functions[0] == 0:
                 count = 1
         except ParseError:
+            unreadable += 1
             continue
         if slots + count > slot_budget:
             ctx.warn(f"itab decoding stopped after {len(itabs)} itabs ({slots} method slots)")
@@ -954,7 +977,10 @@ def _decode_itabs(image: MemoryImage, itab_addrs: Sequence[int], types: Mapping[
         try:
             itabs.append(parse_itab(image, addr, nmethods=count, layout=layout))
         except ParseError:
+            unreadable += 1
             continue
+    if unreadable:
+        ctx.warn(f"{unreadable} itabs could not be read and were skipped")
     return itabs
 
 
@@ -1141,14 +1167,23 @@ def analyze_file(data: bytes, *, options: RecoverOptions = RecoverOptions(),
     """
     try:
         container = parse_container(data, arch=arch)
-    except ParseError:
+    except ParseError as exc:
         image = MemoryImage.from_bytes(data, 0)
         meta = analyze_image(image, options=options, progress=progress, should_cancel=should_cancel)
+        if looks_like_container(data):  # a container whose headers could not be read, not plain data
+            note = f"container headers unreadable ({exc}); file analyzed as raw bytes"
+            meta = dataclasses.replace(meta, warnings=meta.warnings + (note,))
         return meta
-    image = container.memory_image(data)
+    image, dropped = container.map_sections(data)
     hints = sections_from_container(container.sections)
     if find_go_section(container, "pclntab") is None and not image.regions:
         image = MemoryImage.from_bytes(data, 0, ptrsize=container.ptrsize, big_endian=container.big_endian)
     entry = container.entry or None
-    return analyze_image(image, sections=hints, options=options, progress=progress, should_cancel=should_cancel,
+    meta = analyze_image(image, sections=hints, options=options, progress=progress, should_cancel=should_cancel,
                          entry_point=entry)
+    notes = tuple(f"container: {note}" for note in container.notes)
+    if dropped:
+        notes += (f"{dropped} sections were not mapped: they repeat file bytes past twice the file size",)
+    if notes:
+        meta = dataclasses.replace(meta, warnings=meta.warnings + notes)
+    return meta

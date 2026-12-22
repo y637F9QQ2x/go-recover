@@ -214,7 +214,11 @@ def code_ref_roots(bv, limit: int = MAX_CODE_REFS) -> Callable[[int, int], Itera
         if not callable(refs) or not callable(targets):
             return
         seen: Set[int] = set()
-        for count, ref in enumerate(refs(lo, hi - lo)):
+        try:  # the cap bounds the core's own query, not only this loop
+            found = refs(lo, hi - lo, max_items=limit)
+        except TypeError:  # an API without max_items
+            found = refs(lo, hi - lo)
+        for count, ref in enumerate(found):
             if count >= limit:
                 break
             key = getattr(ref, "address", None)

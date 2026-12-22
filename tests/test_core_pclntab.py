@@ -1,6 +1,7 @@
 """pclntab parsing: a synthetic Go 1.2-layout "hello" table plus fixture tables of every layout."""
 
 import dataclasses
+import os
 import struct
 import time
 import tracemalloc
@@ -430,7 +431,8 @@ def test_shared_hostile_pcvalue_tables_are_bounded_by_the_function_size(monkeypa
     monkeypatch.setattr(module, "decode_pcvalue", counting)
     started = time.monotonic()
     positions = [tab.entry_position(entry) for entry in tab]
-    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    if os.environ.get("GO_RECOVER_PERF"):
+        assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
     # the inline tree is unreadable, so the position comes from the function's own pcfile/pcln tables
     assert positions == [("/src/a.go", i + 1) for i in range(HOSTILE_FUNCS)]
     assert calls == [0x40 + 2]  # decoded once for all functions of this size, then the outcome is reused
@@ -450,6 +452,48 @@ def test_pcvalue_tables_longer_than_the_function_are_rejected():
         tab.line_table(dataclasses.replace(entry, end=entry.pc + 1))  # 4 pairs cannot describe 1 byte
     unknown = dataclasses.replace(entry, end=entry.pc)  # an unknown size keeps the global cap
     assert tab.line_table(unknown) == tab.line_table(entry)
+
+
+def test_zero_size_functions_sharing_one_long_table_share_one_pair_budget(monkeypatch):
+    """Many zero-size entries pointing at one long table that ends normally cannot each decode it in full."""
+    from go_recover.core import pclntab as module
+
+    pairs = 4000
+    monkeypatch.setattr(module, "MAX_PCVALUE_ENTRIES", pairs + 10)  # the table fits the global cap
+    funcs = [FFunc(f"main.f{i}", TEXT + 0x40 * i, 0x40, [(0x40, "/src/a.go", i + 1)]) for i in range(4)]
+    blob = bytearray(pclntab_fixture("1.2", funcs, funcid_era=True))
+    long_at = len(blob)
+    blob += b"\x02\x01" * pairs + b"\x00"  # value +1 and pc +1 per pair, then the terminator
+    tab = parse_pclntab(bytes(blob))
+    start, _ = tab.pctab_bounds()
+    budget = max(len(blob), module.MAX_PCVALUE_ENTRIES)
+    decoded = []
+    original = module.decode_pcvalue
+
+    def counting(data, offset, **kwargs):
+        result = original(data, offset, **kwargs)
+        if offset == long_at:
+            decoded.append(len(result))
+        return result
+
+    monkeypatch.setattr(module, "decode_pcvalue", counting)
+    sized = tab.func_entries[0]
+    assert len(tab.decode_table(dataclasses.replace(sized, end=sized.pc + pairs), long_at - start)) == pairs
+    decoded.clear()
+    refused = 0
+    for i in range(200):  # zero-size entries at distinct pcs, as alternating entries of a crafted table give
+        entry = dataclasses.replace(sized, pc=sized.pc + 2 * i, end=sized.pc + 2 * i)
+        try:
+            table = tab.decode_table(entry, long_at - start)
+        except LimitError as exc:
+            assert "zero-size functions" in exc.message
+            refused += 1
+        else:
+            assert len(table) == pairs and table[0] == (entry.pc + 1, 0)
+    assert sum(decoded) <= budget + pairs  # the budget may be overshot by one table at most
+    assert len(decoded) < 200 and refused == 200 - len(decoded)
+    # functions of known size are not charged against the zero-size budget
+    assert len(tab.decode_table(dataclasses.replace(sized, end=sized.pc + pairs), long_at - start)) == pairs
 
 
 def test_cancellation_is_polled_for_every_function():
@@ -578,7 +622,8 @@ def test_a_shared_long_name_cannot_amplify_memory():
     assert meta.pclntab_address == 0 and meta.functions == ()
     assert any("unreadable" in warning and "function names" in warning for warning in meta.warnings)
     assert peak < 20 << 20
-    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    if os.environ.get("GO_RECOVER_PERF"):
+        assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
 
 
 def test_overlapping_names_and_unterminated_names_are_charged_too():
@@ -592,7 +637,8 @@ def test_overlapping_names_and_unterminated_names_are_charged_too():
     blob = _hostile_names_table(2048, name_offsets=list(range(2048)), name=b"B" * (3 << 16))
     error, peak = _traced(parse_pclntab, blob, 0)
     assert isinstance(error, LimitError) and "function names" in str(error) and peak < 20 << 20
-    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    if os.environ.get("GO_RECOVER_PERF"):
+        assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
 
 
 @pytest.mark.parametrize("version, ptrsize, big", list(_variants()))

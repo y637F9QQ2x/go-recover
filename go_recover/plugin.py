@@ -297,6 +297,7 @@ def _launch(bv, task: "_Task") -> Optional["_Task"]:
         if not busy:
             _RUNNING.add(key)
     if busy:
+        task.finish()  # building the task registered it with the core: never leave it in the status bar
         _notify(f"{MENU} is already running on {_file_name(bv)}. Wait for it to finish (or cancel it in the "
                 "status bar) and try again.", level="warn")
         return None
@@ -306,6 +307,7 @@ def _launch(bv, task: "_Task") -> Optional["_Task"]:
     except Exception:
         with _RUNNING_LOCK:
             _RUNNING.discard(key)
+        task.finish()  # it never ran, so its own run() cannot finish it
         raise
     return task
 

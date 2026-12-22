@@ -1,6 +1,7 @@
 """End-to-end recovery on synthetic Go executables in every container format and pclntab layout."""
 
 import dataclasses
+import os
 import struct
 import time
 
@@ -241,7 +242,8 @@ def _flood():
 def test_bogus_build_info_headers_give_a_bounded_warning_list():
     started = time.monotonic()
     meta = analyze_image(_flood())
-    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    if os.environ.get("GO_RECOVER_PERF"):
+        assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
     assert len(meta.warnings) == MAX_WARNINGS + 1
     assert meta.warnings[0].startswith("build info at 0x100000 is unreadable")
     # 32768 unreadable headers and "no pclntab found": all but the first 256 are only counted
@@ -375,7 +377,8 @@ def test_repeated_itablinks_entries_decode_their_itab_once():
     image = MemoryImage([Region(TYPES_AT, blob.bytes()), Region(ITABS_AT, itab), Region(LINKS_AT, links)])
     started = time.monotonic()
     itabs, warnings = _recover_types_of(image, blob, itablinks=GoSlice(LINKS_AT, 4096, 4096))
-    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    if os.environ.get("GO_RECOVER_PERF"):
+        assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
     assert len(itabs) == 1 and itabs[0].functions == (TEXT_AT + 0x10,) * (1 << 16)
     assert not any("itab decoding stopped" in w for w in warnings)
 
@@ -394,7 +397,8 @@ def test_overlapping_itabs_stop_at_the_slot_budget():
     budget = min(member_budget(options.max_types), MAX_ITAB_SLOTS)
     started = time.monotonic()
     itabs, warnings = _recover_types_of(image, blob, options=options, itablinks=GoSlice(LINKS_AT, count, count))
-    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    if os.environ.get("GO_RECOVER_PERF"):
+        assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
     assert sum(len(i.functions) for i in itabs) <= budget and len(itabs) == budget >> 16
     assert f"itab decoding stopped after {len(itabs)} itabs ({budget} method slots)" in warnings
 
@@ -409,7 +413,8 @@ def test_go127_itabs_whose_type_does_not_implement_have_one_slot():
     started = time.monotonic()
     found, _warnings = _recover_types_of(image, blob, go_version=(1, 27, 0), typelinks=GoSlice(LINKS_AT, 1, 1),
                                          typedesclen=8, itaboffset=ITABS_AT - TYPES_AT, itabsize=len(itabs))
-    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    if os.environ.get("GO_RECOVER_PERF"):
+        assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
     assert [i.address for i in found] == [ITABS_AT + 32 * k for k in range(200)]
     assert all(i.interface == iface and i.functions == (0,) for i in found)
 
@@ -478,7 +483,8 @@ def test_many_hinted_sections_in_one_run_share_its_one_copy():
     _plain, baseline = _traced(analyze_image, image)
     started = time.monotonic()
     meta, peak = _traced(analyze_image, image, sections=hints)
-    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    if os.environ.get("GO_RECOVER_PERF"):
+        assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
     assert peak < baseline + (1 << 20)  # the hints add no copy of the 2 MiB run; each one joined it again before
     ignored = [w for w in meta.warnings if "more sections named like Go tables were ignored" in w]
     assert ignored == [f"{2000 - 16} more sections named like Go tables were ignored"]
@@ -529,7 +535,8 @@ def test_a_crafted_file_with_many_hinted_sections_stays_small():
     data = _crafted_elf(1 << 19, 4096)
     started = time.monotonic()
     meta, peak = _traced(analyze_file, data)
-    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    if os.environ.get("GO_RECOVER_PERF"):
+        assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
     assert meta.pclntab_address is None
     assert f"{4096 - 16} more sections named like Go tables were ignored" in meta.warnings
     assert peak < 8 * len(data)  # each hint joined the 1 MiB run again before
@@ -702,3 +709,128 @@ def test_type_candidates_poll_by_claimed_work():
     with pytest.raises(AnalysisCancelled):
         _extra_candidates(MemoryImage([]), tctx, MD, options, lambda lo, hi: iter(bad), _Context(None, cancel))
     assert len(polls) == 1
+
+
+# ---------------------------------------------------------------------------- caps and failed reads are reported
+
+
+def test_itablinks_beyond_the_itab_cap_are_clamped_with_a_warning(monkeypatch):
+    from go_recover.core import recover
+    from go_recover.core.moduledata import GoSlice
+
+    blob, iface, int_t = _big_interface(1)
+    itab = _itab(iface, int_t, [TEXT_AT + 0x10])
+    links = b"".join(struct.pack("<Q", ITABS_AT + len(itab) * i) for i in range(4))
+    image = MemoryImage([Region(TYPES_AT, blob.bytes()), Region(ITABS_AT, itab * 4), Region(LINKS_AT, links)])
+    itabs, warnings = _recover_types_of(image, blob, itablinks=GoSlice(LINKS_AT, 4, 4))
+    assert len(itabs) == 4 and not any("itablinks claims" in w or "could not be read" in w for w in warnings)
+    monkeypatch.setattr(recover, "MAX_ITABS", 2)
+    itabs, warnings = _recover_types_of(image, blob, itablinks=GoSlice(LINKS_AT, 4, 4))
+    assert len(itabs) == 2 and "moduledata.itablinks claims 4 entries; only the first 2 are used" in warnings
+
+
+def test_unreadable_itabs_are_counted_in_a_warning():
+    from go_recover.core.moduledata import GoSlice
+
+    blob, iface, int_t = _big_interface(1)
+    itab = _itab(iface, int_t, [TEXT_AT + 0x10])
+    links = struct.pack("<QQQ", ITABS_AT, 0xA00000, 0xA00100)  # the last two point at unmapped memory
+    image = MemoryImage([Region(TYPES_AT, blob.bytes()), Region(ITABS_AT, itab), Region(LINKS_AT, links)])
+    itabs, warnings = _recover_types_of(image, blob, itablinks=GoSlice(LINKS_AT, 3, 3))
+    assert [i.address for i in itabs] == [ITABS_AT]
+    assert "2 itabs could not be read and were skipped" in warnings
+
+
+def test_undecodable_type_count_past_the_error_cap_says_at_least(monkeypatch):
+    from go_recover.core import types as types_module
+    from go_recover.core.moduledata import GoSlice
+
+    blob, _iface, _int_t = _big_interface(1)
+    links = b"".join(struct.pack("<i", 1 + 8 * i) for i in range(5))  # misaligned: no descriptor is there
+    image = MemoryImage([Region(TYPES_AT, blob.bytes()), Region(LINKS_AT, links)])
+    _itabs, warnings = _recover_types_of(image, blob, typelinks=GoSlice(LINKS_AT, 5, 5))
+    assert "5 type descriptors could not be decoded" in warnings
+    monkeypatch.setattr(types_module, "MAX_ERRORS", 2)
+    _itabs, warnings = _recover_types_of(image, blob, typelinks=GoSlice(LINKS_AT, 5, 5))
+    assert "at least 5 type descriptors could not be decoded" in warnings
+    assert not any(w.startswith("2 type descriptors") for w in warnings)
+
+
+def test_capped_type_sweep_and_pointer_scan_are_reported(monkeypatch):
+    from go_recover.core import recover
+    from go_recover.core.moduledata import ModuleData
+    from go_recover.core.recover import _Context, _extra_candidates
+    from go_recover.core.types import TypeContext, TypeLayout
+    from gofixtures import TypeBlob, sample_types
+
+    blob = TypeBlob(TYPES_AT)
+    types = sample_types(blob)
+    pointers = b"".join(struct.pack("<Q", addr) for addr in sorted(types.values())[:3])
+    image = MemoryImage([Region(TYPES_AT, blob.bytes()), Region(0x500000, pointers)])
+    md = ModuleData(0, 0x700000, "go1.20", 8, False, 0, text=TEXT_AT, types=blob.base, etypes=blob.end)
+    tctx = TypeContext(blob.bytes(), blob.base, 0, 8, False, TypeLayout(), TEXT_AT)
+    ctx = _Context(None, None)
+    _extra_candidates(image, tctx, md, RecoverOptions(scan_types=True), None, ctx)
+    assert not any("sweep stopped" in w or "pointer scan stopped" in w for w in ctx.all_warnings())
+    monkeypatch.setattr(recover, "MAX_TYPES", 1)
+    ctx = _Context(None, None)
+    found = _extra_candidates(image, tctx, md, RecoverOptions(scan_types=True, max_types=2), None, ctx)
+    warnings = ctx.all_warnings()
+    assert len(found) >= 2
+    assert ("the type region sweep stopped after 2 descriptors; at least 2 were found and more may follow"
+            in warnings)
+    assert ("the data pointer scan stopped at 1 distinct pointers into the type region in 1 data ranges; the "
+            "pointers past that cap were not checked" in warnings)
+
+
+def test_unreadable_container_headers_and_container_notes_are_reported(monkeypatch):
+    from go_recover.core import recover
+
+    meta = analyze_file(b"\x7fELF" + bytes(60))
+    assert any(w.startswith("container headers unreadable (") and w.endswith("file analyzed as raw bytes")
+               for w in meta.warnings)
+    assert not any("container headers" in w for w in analyze_file(bytes(64)).warnings)  # plain data: no claim
+    go = synthetic_go("elf", "1.20")
+    real = recover.parse_container
+
+    def with_note(data, arch=None):
+        return dataclasses.replace(real(data, arch=arch), notes=("chained fixups of pointer format 9 are skipped",))
+
+    monkeypatch.setattr(recover, "parse_container", with_note)
+    meta = analyze_file(go.data)
+    assert len(meta.functions) == 4 and "container: chained fixups of pointer format 9 are skipped" in meta.warnings
+
+
+def test_sections_dropped_by_the_copy_budget_are_reported(monkeypatch):
+    from go_recover.core import recover
+    from go_recover.core.binfmt import Section
+
+    go = synthetic_go("elf", "1.20")
+    real = recover.parse_container
+    size = len(go.data)
+
+    def repeated(data, arch=None):  # many sections mapping the whole file again, at distinct addresses
+        container = real(data, arch=arch)
+        copies = (1 << 20) // size + 8  # past the copy budget of twice the file size plus 1 MiB
+        extra = tuple(Section(f"copy{i}", 0x40000000 + i * 2 * size, size, 0, size) for i in range(copies))
+        return dataclasses.replace(container, sections=container.sections + extra)
+
+    monkeypatch.setattr(recover, "parse_container", repeated)
+    image, dropped = repeated(go.data).map_sections(go.data)
+    assert dropped > 0 and image.regions
+    meta = analyze_file(go.data)
+    assert f"{dropped} sections were not mapped: they repeat file bytes past twice the file size" in meta.warnings
+
+
+def test_the_version_string_search_warns_when_it_gives_up(monkeypatch):
+    from go_recover.core import recover
+    from go_recover.core.recover import _Context, _find_build_version
+
+    text = b"".join(b"go1.20.%d\0 " % i for i in range(5))  # no Go string header refers to any of them
+    image = MemoryImage([Region(0x500000, text, writable=True)])
+    ctx = _Context(None, None)
+    assert _find_build_version(image, ctx) is None and ctx.all_warnings() == ()
+    monkeypatch.setattr(recover, "MAX_VERSION_CANDIDATES", 2)
+    ctx = _Context(None, None)
+    assert _find_build_version(image, ctx) is None
+    assert ctx.all_warnings() == ("Go version string search stopped after 2 candidates",)

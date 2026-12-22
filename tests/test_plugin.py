@@ -208,6 +208,25 @@ def test_a_second_command_on_the_same_view_is_refused(view):
     assert plugin.recover_all(other).completed  # other views are not blocked
 
 
+def test_a_refused_or_unstartable_task_is_finished(view):
+    """Building a task registers it with the core, so a task that never runs must still be finished."""
+    key = plugin._view_key(view)
+    plugin._RUNNING.add(key)
+    refused = plugin.RecoverTask(view, "all")
+    assert plugin._launch(view, refused) is None
+    assert refused.finished and not refused.started
+    plugin._RUNNING.discard(key)
+
+    class Unstartable(plugin.RecoverTask):
+        def start(self):
+            raise RuntimeError("thread could not start")
+
+    broken = Unstartable(view, "all")
+    with pytest.raises(RuntimeError):
+        plugin._launch(view, broken)
+    assert broken.finished and key not in plugin._RUNNING
+
+
 def test_show_build_info():
     go = synthetic_go("elf", "1.20")
     bv = view_from_synthetic(go, filename="/samples/my_tool")

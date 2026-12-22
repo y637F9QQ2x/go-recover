@@ -32,6 +32,7 @@ __all__ = [
     "Section",
     "Segment",
     "find_go_section",
+    "looks_like_container",
     "parse_container",
 ]
 
@@ -106,6 +107,10 @@ class Container:
         return next((s for s in self.sections if s.name == name), None)
 
     def memory_image(self, data: Buffer) -> MemoryImage:
+        """The image :meth:`map_sections` builds, without its count of dropped sections."""
+        return self.map_sections(data)[0]
+
+    def map_sections(self, data: Buffer) -> Tuple[MemoryImage, int]:
         """Map the file-backed bytes of every section (of the segments if there are no sections), fixed up.
 
         Items are taken in address order, longer first, as :class:`MemoryImage`
@@ -115,7 +120,8 @@ class Container:
         are kept, which gives the same image as mapping every item whole.
         The copied bytes are capped at twice the file size (plus 1 MiB);
         sections of a well-formed file map disjoint file ranges and stay far
-        below that.
+        below that.  Returns ``(image, dropped)``: ``dropped`` counts the
+        sections (or segments) left out because that cap was reached.
         """
         regions: List[Region] = []
         items: Sequence[object] = self.sections if any(s.file_size for s in self.sections) else self.segments
@@ -136,14 +142,16 @@ class Container:
         covered_end = -1
         copied = 0
         budget = 2 * size + (1 << 20)
-        for addr, length, offset, item in spans:
+        dropped = 0
+        for index, (addr, length, offset, item) in enumerate(spans):
             end = addr + length
             if end <= covered_end:
                 continue  # fully mapped by an earlier item
             cut = max(0, covered_end - addr)
             start = addr + cut
             if copied + length - cut > budget:
-                break  # sections that map the same file bytes again and again
+                dropped = len(spans) - index  # sections that map the same file bytes again and again
+                break
             chunk = bytes(data[offset + cut:offset + length])
             copied += len(chunk)
             covered_end = end
@@ -165,7 +173,7 @@ class Container:
                 chunk = bytes(patched)
             regions.append(Region(start, chunk, getattr(item, "name"), getattr(item, "readable"),
                                   getattr(item, "writable"), getattr(item, "executable")))
-        return MemoryImage(regions, ptrsize=self.ptrsize, big_endian=self.big_endian)
+        return MemoryImage(regions, ptrsize=self.ptrsize, big_endian=self.big_endian), dropped
 
 
 def find_go_section(container: Container, kind: str) -> Optional[Section]:
@@ -177,6 +185,16 @@ def find_go_section(container: Container, kind: str) -> Optional[Section]:
     if kind in ("pclntab", "typelink", "itablink"):
         return next((s for s in container.sections if s.name.endswith(suffixes)), None)
     return None
+
+
+_MACHO_MAGICS = (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe")
+_FAT_MAGICS = (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf")
+
+
+def looks_like_container(data: Buffer) -> bool:
+    """Whether ``data`` starts with an ELF, PE (``MZ``) or Mach-O (thin or fat) magic."""
+    head = bytes(data[:4])
+    return head == b"\x7fELF" or head[:2] == b"MZ" or head in _MACHO_MAGICS or head in _FAT_MAGICS
 
 
 def parse_container(data: Buffer, *, arch: Optional[str] = None) -> Container:

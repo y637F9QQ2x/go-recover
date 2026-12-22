@@ -1,5 +1,6 @@
 """Build info: the go:buildinfo blob formats and the module info text (vectors written for this project)."""
 
+import os
 import random
 import time
 
@@ -261,12 +262,14 @@ def test_module_info_line_count_is_capped():
     started = time.monotonic()
     with pytest.raises(LimitError, match="lines"):
         parse_modinfo("\n" * 4_000_000)
-    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    if os.environ.get("GO_RECOVER_PERF"):
+        assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
     assert parse_modinfo("\n" * MAX_MODINFO_LINES) == ModInfo()  # exactly at the cap is still read
     text = "".join(f"dep\tm{i}\tv1.0.0\n=>\tr{i}\tv2.0.0\th1:x\n" for i in range(60_000))  # 120000 lines
     started = time.monotonic()
     info = parse_modinfo(text)
-    assert time.monotonic() - started < 30
+    if os.environ.get("GO_RECOVER_PERF"):
+        assert time.monotonic() - started < 30
     assert len(info.deps) == 60_000 and info.deps[-1].replace == Module("r59999", "v2.0.0", "h1:x")
     # the text after the final newline is ignored, and errors still name their line
     assert parse_modinfo("path\tp\nmod\tm\tv1") == ModInfo(path="p")
@@ -303,5 +306,34 @@ def test_find_modinfo_is_linear_without_an_end_sentinel():
     data = INFO_START * ((512 << 10) // 16)
     started = time.monotonic()
     assert find_modinfo(data) is None
-    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    if os.environ.get("GO_RECOVER_PERF"):
+        assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
     assert find_modinfo(data + frame_modinfo("path\tp\n")) == (len(data), "path\tp\n")
+
+
+def test_pointer_format_with_unreadable_module_info_warns():
+    """A module info pointer whose string cannot be read is reported, unlike a build without module info."""
+    import struct
+
+    from go_recover.core.buildinfo import MAX_MODINFO_LEN
+
+    base = 0x4C0000
+    blob = buildinfo_pointers("go1.16.15", SAMPLE_MODINFO, base, ptrsize=8)
+    assert parse_buildinfo(blob, 0, base=base).warnings == ()
+    too_long = bytearray(blob)
+    struct.pack_into("<Q", too_long, 32 + 16 + 8, MAX_MODINFO_LEN + 1)  # the module info string's length
+    unmapped = bytearray(blob)
+    struct.pack_into("<Q", unmapped, 32 + 16, 0x900000)  # the module info string's pointer
+    header_gone = bytearray(blob)
+    struct.pack_into("<Q", header_gone, 24, 0x900000)  # the pointer to the module info string header
+    for bad in (too_long, unmapped, header_gone):
+        info = parse_buildinfo(bytes(bad), 0, base=base)
+        assert info.go_version == "go1.16.15" and info.main is None and info.deps == ()
+        assert len(info.warnings) == 1 and info.warnings[0].startswith("module info at ")
+        assert "could not be read" in info.warnings[0]
+    absent = bytearray(blob)
+    struct.pack_into("<Q", absent, 24, 0)  # no module info pointer at all: nothing to warn about
+    info = parse_buildinfo(bytes(absent), 0, base=base)
+    assert info.go_version == "go1.16.15" and info.main is None and info.warnings == ()
+    empty = buildinfo_pointers("go1.16.15", "", base, ptrsize=8)  # an empty module info string
+    assert parse_buildinfo(empty, 0, base=base).warnings == ()

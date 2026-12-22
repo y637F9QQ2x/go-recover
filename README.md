@@ -243,7 +243,7 @@ issue and it will be corrected.
 The core parsers in `go_recover/core/` use only the Python standard library.
 The tests replace Binary Ninja with a stub of its Python API
 (`tests/fake_binaryninja`), so no Binary Ninja installation is needed. These
-are the commands CI runs (on Linux, Windows and macOS with Python 3.10-3.13);
+are the commands CI runs (on Linux and Windows with Python 3.10-3.13);
 the last one fails when the core's line and branch coverage drops below 90%:
 
 ```
@@ -258,6 +258,7 @@ Tests that depend on the machine are skipped unless they are switched on:
 |---|---|
 | `GO_RECOVER_REAL_BINARIES=1` | Checks the Go programs found in common install locations (GitHub CLI, Docker Desktop's tools, a Go toolchain); the results depend on whatever builds happen to be installed. |
 | `GO_RECOVER_SAMPLES=<dir>` | Checks every executable below a directory. |
+| `GO_RECOVER_PERF=1` | Also checks the elapsed-time bounds of the adversarial-input tests; without it those tests still do their work and check their functional bounds, but never compare a clock against a budget. |
 | `BN_PYTHON_API=<dir>` | The directory that contains a Binary Ninja installation's `binaryninja/` Python package; the API conformance test compares the stub with it (the usual install locations are tried without it, and the test is skipped when none is found). |
 
 ## License

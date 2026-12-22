@@ -70,6 +70,7 @@ __all__ = [
     "parse_typelinks",
     "short_type_name",
     "pointers_into",
+    "sweep_type_region",
     "sweep_types",
     "uncommon_offset",
     "valid_descriptor",
@@ -717,7 +718,8 @@ def _uncommon_at(ctx: TypeContext, addr: int, pos: int) -> _Uncommon:
 class TypeCollection:
     """``members_capped`` tells that the member budget (``max_members``) stopped the collection;
     ``members`` is the work done against it (one per descriptor plus its fields, methods and parameters).
-    ``names_capped`` and ``name_chars`` are the same for the name budget (``max_name_chars``)."""
+    ``names_capped`` and ``name_chars`` are the same for the name budget (``max_name_chars``).
+    ``failures`` counts every undecodable descriptor; ``errors`` keeps at most ``MAX_ERRORS`` of them."""
 
     types: Dict[int, GoType]
     errors: Dict[int, str]
@@ -726,6 +728,7 @@ class TypeCollection:
     members: int = 0
     names_capped: bool = False
     name_chars: int = 0
+    failures: int = 0
 
 
 def member_budget(max_types: int) -> int:
@@ -849,7 +852,7 @@ def collect_types(ctx: TypeContext, roots: Iterable[int], *, max_types: int = MA
             if ref and ref not in seen:
                 seen.add(ref)
                 queue.append(ref)
-    return TypeCollection(types, errors, truncated, capped, work, names_capped, chars)
+    return TypeCollection(types, errors, truncated, capped, work, names_capped, chars, failures)
 
 
 def descriptor_size(parsed: GoType, ptrsize: int, layout: TypeLayout = TypeLayout()) -> int:
@@ -864,19 +867,24 @@ def descriptor_size(parsed: GoType, ptrsize: int, layout: TypeLayout = TypeLayou
 
 
 def walk_types(ctx: TypeContext, start: int, end: int, *, max_types: int = MAX_TYPES,
-               should_cancel: Optional[Callable[[], bool]] = None) -> Tuple[List[int], Optional[str]]:
+               should_cancel: Optional[Callable[[], bool]] = None, max_members: Optional[int] = None,
+               max_name_chars: Optional[int] = None) -> Tuple[List[int], Optional[str]]:
     """The descriptors laid out back to back in ``[start, end)``.
 
     This is how the Go 1.27+ runtime enumerates a module's types now that
     the typelinks are gone: from ``types + ptrsize`` to ``types +
     typedesclen``, each descriptor pointer-aligned.  Returns ``(addresses,
     error)``; ``error`` tells why the walk stopped early (an undecodable
-    descriptor or ``max_types``).
+    descriptor, ``max_types``, or the member budget ``max_members`` (default
+    :func:`member_budget`) or name budget ``max_name_chars`` (default
+    :data:`NAME_CHAR_BUDGET`) spent by the descriptors decoded so far).
     """
     p = ctx.ptrsize
+    budget = member_budget(max_types) if max_members is None else max_members
+    name_budget = NAME_CHAR_BUDGET if max_name_chars is None else max_name_chars
     addr = start
     found: List[int] = []
-    work = 0
+    work = chars = 0
     while addr < end:
         addr = _align(addr, p)
         if addr >= end:
@@ -894,6 +902,11 @@ def walk_types(ctx: TypeContext, start: int, end: int, *, max_types: int = MAX_T
         if should_cancel is not None and _crossed(before, work) and should_cancel():
             raise AnalysisCancelled("type walk cancelled")
         found.append(addr)
+        if work > budget:
+            return found, f"stopped after decoding {budget} fields, methods and parameters"
+        chars += _referenced_chars(parsed)
+        if chars > name_budget:
+            return found, f"stopped after decoding {name_budget} characters of names and tags"
         addr += descriptor_size(parsed, p, ctx.layout)
     return found, None
 
@@ -1241,6 +1254,15 @@ def sweep_types(ctx: TypeContext, *, max_types: int = MAX_TYPES,
                 should_cancel: Optional[Callable[[], bool]] = None,
                 known: Optional[AbstractSet[int]] = None, max_members: Optional[int] = None,
                 max_name_chars: Optional[int] = None) -> List[int]:
+    """The addresses :func:`sweep_type_region` finds, without its ``capped`` flag."""
+    return sweep_type_region(ctx, max_types=max_types, should_cancel=should_cancel, known=known,
+                             max_members=max_members, max_name_chars=max_name_chars)[0]
+
+
+def sweep_type_region(ctx: TypeContext, *, max_types: int = MAX_TYPES,
+                      should_cancel: Optional[Callable[[], bool]] = None,
+                      known: Optional[AbstractSet[int]] = None, max_members: Optional[int] = None,
+                      max_name_chars: Optional[int] = None) -> Tuple[List[int], bool]:
     """Addresses of every pointer-aligned position of the type region holding a :func:`valid_descriptor`.
 
     The sweep resumes after the fixed header of each descriptor it accepts
@@ -1249,7 +1271,9 @@ def sweep_types(ctx: TypeContext, *, max_types: int = MAX_TYPES,
     accepted descriptors count against ``max_members`` (default
     :func:`member_budget`) and their name and tag characters against
     ``max_name_chars`` (default :data:`NAME_CHAR_BUDGET`), and the sweep
-    stops when either is spent.
+    stops when either is spent.  Returns ``(addresses, capped)``; ``capped``
+    tells that ``max_types`` or a budget stopped the sweep before the end of
+    the region, so more descriptors may follow.
     """
     p = ctx.ptrsize
     hdr = header_size(p)
@@ -1277,11 +1301,11 @@ def sweep_types(ctx: TypeContext, *, max_types: int = MAX_TYPES,
                 work += 1 + _member_count(parsed)
                 chars += _referenced_chars(parsed)
                 if work > budget or chars > name_budget:
-                    break
+                    return found, True
                 offset += hdr
                 continue
         offset += p
-    return found
+    return found, offset <= end
 
 
 def pointers_into(data: Buffer, base: int, lo: int, hi: int, *, ptrsize: int = 8, big_endian: bool = False,

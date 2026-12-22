@@ -485,16 +485,28 @@ def _inline_string(data: Buffer, pos: int, max_len: int) -> Tuple[bytes, int]:
 
 def _pointer_string(image: MemoryImage, addr: int, ptrsize: int, big_endian: bool, max_len: int) -> bytes:
     """The Go string whose (pointer, length) header is at ``addr`` (``b""`` if unreadable)."""
+    data = _read_pointer_string(image, addr, ptrsize, big_endian, max_len)
+    return b"" if data is None else data
+
+
+def _read_pointer_string(image: MemoryImage, addr: int, ptrsize: int, big_endian: bool,
+                         max_len: int) -> Optional[bytes]:
+    """The Go string whose (pointer, length) header is at ``addr``; ``None`` if it cannot be read.
+
+    Unreadable means an unmapped header or string, or a length above
+    ``max_len``; an empty string (length 0) is read as ``b""``.
+    """
     order = "big" if big_endian else "little"
     header = image.try_read(addr, 2 * ptrsize)
     if header is None:
-        return b""
+        return None
     ptr = int.from_bytes(header[:ptrsize], order)
     length = int.from_bytes(header[ptrsize:], order)
     if length > max_len:
+        return None
+    if length == 0:
         return b""
-    data = image.try_read(ptr, length)
-    return b"" if data is None else data
+    return image.try_read(ptr, length)
 
 
 def parse_buildinfo(data: Buffer, offset: Optional[int] = None, *, base: int = 0,
@@ -534,7 +546,14 @@ def parse_buildinfo(data: Buffer, offset: Optional[int] = None, *, base: int = 0
         version = _pointer_string(mem, version_ptr, ptrsize, big_endian, MAX_VERSION_LEN)
         if not version:
             raise ParseError("build info has no Go version", offset)
-        mod = _pointer_string(mem, mod_ptr, ptrsize, big_endian, MAX_MODINFO_LEN)
+        read = _read_pointer_string(mem, mod_ptr, ptrsize, big_endian, MAX_MODINFO_LEN) if mod_ptr else b""
+        if read is None:  # a module info pointer whose string cannot be read is not "no module info"
+            info = buildinfo_from_strings(version.decode("utf-8", "replace"), b"", ptrsize=ptrsize,
+                                          big_endian=big_endian, inline=inline, offset=offset)
+            note = (f"module info at {mod_ptr:#x} could not be read (unmapped, or longer than "
+                    f"{MAX_MODINFO_LEN} bytes); module, dependencies and settings are missing")
+            return replace(info, warnings=info.warnings + (note,))
+        mod = read
     return buildinfo_from_strings(version.decode("utf-8", "replace"), mod, ptrsize=ptrsize, big_endian=big_endian,
                                   inline=inline, offset=offset)
 

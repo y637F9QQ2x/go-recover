@@ -94,7 +94,7 @@ def test_name_and_description(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.match(version) and SERVER_VERSION_RE.match(version) and len(version) <= 16
-    assert version == "1.2.2"
+    assert version == "1.2.3"
     from go_recover import __version__
 
     assert __version__ == version
@@ -142,6 +142,14 @@ def test_line_endings_ci_matrix_and_release_workflow():
     assert "python -m coverage run -m pytest tests/ -v" in ci and "python -m coverage report" in ci
     release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "uses: Vector35/plugin_actions@v1" in release
+
+
+def test_the_readme_names_the_ci_platforms_and_the_perf_switch():
+    """The Development section names only the platforms CI runs on and documents the timing opt-in."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "macos" not in readme.lower()
+    assert "CI runs (on Linux and Windows with Python 3.10-3.13)" in readme
+    assert "| `GO_RECOVER_PERF=1` |" in readme
 
 
 ATTRIBUTION_PHRASES = ("co-authored" + "-by", "generated with cl" + "aude", "anthro" + "pic", "chat" + "gpt",

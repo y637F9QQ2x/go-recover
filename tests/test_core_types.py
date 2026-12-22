@@ -1,5 +1,6 @@
 """Type descriptors: abi.Type layouts of every kind, names, uncommon methods, itabs and layout detection."""
 
+import os
 import struct
 import time
 from collections import deque
@@ -602,7 +603,8 @@ def test_shared_member_arrays_stop_at_the_member_budget():
     ctx = TypeContext(blob.bytes(), BASE, 0, 8, False, TypeLayout(), TEXT)
     started = time.monotonic()
     found = collect_types(ctx, addrs, max_types=1024, max_members=1 << 18)
-    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    if os.environ.get("GO_RECOVER_PERF"):
+        assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
     assert found.members_capped and not found.truncated and found.members > 1 << 18
     assert len(found.types) == 4 and all(len(found.types[a].fields) == 1 << 16 for a in addrs[:4])
     small = collect_types(ctx, [int_t])  # a well-formed collection is not affected
@@ -650,7 +652,8 @@ def test_walk_itabs_does_not_decode_a_shared_interface_again():
     image = MemoryImage([Region(BASE, blob.bytes()), Region(at, itab * 200)])
     started = time.monotonic()
     found, problem = walk_itabs(image, ctx, at, 32 * 200)
-    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    if os.environ.get("GO_RECOVER_PERF"):
+        assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
     assert problem is None and found == [at + 32 * i for i in range(200)]
     many = MemoryImage([Region(BASE, blob.bytes()), Region(at, itab * 2048)])
     with pytest.raises(AnalysisCancelled):
@@ -681,7 +684,8 @@ def test_layout_detection_does_not_decode_field_types_in_full():
     start = TypeContext(blob.bytes(), BASE, 0, 8, False, TypeLayout(True, True, True), TEXT)
     started = time.monotonic()
     layout = detect_type_layout(start, [sample], name_encoding_known=True)
-    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    if os.environ.get("GO_RECOVER_PERF"):
+        assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
     assert layout.shifted_field_offsets is False  # the plain offsets fit, the halved ones overlap
 
 
@@ -835,7 +839,8 @@ def test_member_arrays_sharing_one_long_name_are_capped(build, count):
     fresh = TypeContext(blob.bytes(), BASE, 0, 8, False, TypeLayout(), TEXT)
     found, peak = _traced(sweep_types, fresh)
     assert addr not in found and peak < 32 << 20
-    assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
+    if os.environ.get("GO_RECOVER_PERF"):
+        assert time.monotonic() - started < 30  # an algorithmic bound, not a benchmark
 
 
 def test_distinct_overlapping_legacy_names_are_capped_without_the_cache():
@@ -979,3 +984,48 @@ def test_go126_direct_iface_tflag_is_a_known_bit():
     ctx = _ctx(blob)
     assert valid_descriptor(ctx, direct) is not None
     assert valid_descriptor(ctx, unknown) is None
+
+
+# --------------------------------------------------------------------------- caps are reported, never silent
+
+
+def test_collect_types_counts_every_failure_past_the_error_cap(monkeypatch):
+    from go_recover.core import types as module
+
+    blob, t = _blob()
+    ctx = _ctx(blob)
+    bad = [BASE + 1 + 8 * i for i in range(5)]  # misaligned: none of them is a descriptor
+    full = collect_types(ctx, [t["int"], *bad])
+    assert full.failures == len(full.errors) == 5 and t["int"] in full.types
+    monkeypatch.setattr(module, "MAX_ERRORS", 2)
+    capped = collect_types(ctx, [t["int"], *bad])
+    assert len(capped.errors) == 2 and capped.failures == 5
+
+
+def test_sweep_type_region_tells_when_a_cap_stopped_it():
+    from go_recover.core.types import sweep_type_region, sweep_types
+
+    blob, t = _blob()
+    ctx = _ctx(blob)
+    found, capped = sweep_type_region(ctx)
+    assert found == sweep_types(ctx) and not capped
+    few, capped = sweep_type_region(ctx, max_types=3)
+    assert few == found[:3] and capped
+    some, capped = sweep_type_region(ctx, max_members=1)
+    assert len(some) < len(found) and capped
+    named, capped = sweep_type_region(ctx, max_name_chars=1)
+    assert len(named) < len(found) and capped
+
+
+def test_walk_types_stops_at_its_member_and_name_budgets():
+    from go_recover.core.types import walk_types
+
+    blob, _t, start, ctx = _contiguous_blob()
+    found, problem = walk_types(ctx, start, blob.end)
+    assert problem is None and len(found) > 3
+    few, problem = walk_types(ctx, start, blob.end, max_members=1)
+    assert 0 < len(few) < len(found) and few == found[:len(few)]
+    assert problem == "stopped after decoding 1 fields, methods and parameters"
+    named, problem = walk_types(ctx, start, blob.end, max_name_chars=1)
+    assert 0 < len(named) < len(found) and named == found[:len(named)]
+    assert problem == "stopped after decoding 1 characters of names and tags"

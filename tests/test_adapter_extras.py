@@ -241,6 +241,35 @@ def test_code_reference_roots():
     assert hidden in meta.type_map()
 
 
+def test_code_reference_roots_pass_the_cap_to_the_core_query():
+    """The cap reaches get_code_refs(max_items=...), so the core never builds the full reference array."""
+    go = synthetic_go("elf", "1.20", extra_types=True)
+    bv = view_from_synthetic(go)
+    hidden = go.types["main.Hidden"]
+    bv.add_fake_function(go.text)
+    bv.code_refs = [(go.text + 4, hidden), (go.text + 8, hidden)]
+    calls = []
+    original = bv.get_code_refs
+
+    def recording(addr, length=None, max_items=None):
+        calls.append((addr, length, max_items))
+        return original(addr, length, max_items)
+
+    bv.get_code_refs = recording
+    lo, hi = go.types_base, go.types_base + 0x2000
+    assert list(adapter.code_ref_roots(bv, limit=7)(lo, hi)) == [hidden, hidden]
+    assert calls == [(lo, hi - lo, 7)]
+
+    def without_max_items(addr, length=None):  # an older API: the two-argument call still works
+        calls.append((addr, length))
+        return original(addr, length)
+
+    calls.clear()
+    bv.get_code_refs = without_max_items
+    assert list(adapter.code_ref_roots(bv, limit=7)(lo, hi)) == [hidden, hidden]
+    assert calls == [(lo, hi - lo)]
+
+
 def test_show_message_icons():
     adapter.show_message("t", "x", warning=True)
     adapter.show_message("t", "y")
