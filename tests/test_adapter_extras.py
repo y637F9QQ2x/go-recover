@@ -327,3 +327,81 @@ def test_itab_references_are_cancellable():
     bv.add_user_data_ref = lambda source, target: everything.append((source, target))
     adapter._apply_runtime_types(bv, meta, None, adapter.ApplySummary(), None, lambda: False)
     assert len(everything) == 10_000 and everything[:len(added)] == added
+
+
+def test_the_data_variable_cap_is_counted_logged_once_and_reported(monkeypatch):
+    go, bv, meta = _analyzed()
+    full = adapter.apply_metadata(bv, meta, adapter.ApplyOptions(define_types=False), None)
+    assert full.data_vars_capped == 0
+    assert not [r for r in full.rows() if r[0].startswith("Data variables not typed")]
+    total = full.data_vars
+    go, bv, meta = _analyzed()
+    bn.LOG.clear()
+    monkeypatch.setattr(adapter, "MAX_DATA_VARS", 5)
+    capped = adapter.apply_metadata(bv, meta, adapter.ApplyOptions(define_types=False), None)
+    assert capped.data_vars == 5 and capped.data_vars_capped == total - 5 > 0
+    warnings = [t for level, t, _g in bn.LOG if level == "warn" and "data variables were typed" in t]
+    assert warnings == ["5 data variables were typed; the rest are left untyped (the report counts them)"]
+    rows = dict(capped.rows())
+    assert rows["Data variables not typed (limit of 5 reached)"] == f"at least {total - 5}"
+    off = dict(capped.rows(adapter.ApplyOptions(data_types=False)))
+    assert not [k for k in off if k.startswith("Data variables not typed")]
+
+
+def test_structs_that_get_no_c_type_are_counted_and_logged():
+    go, bv, meta = _analyzed()
+    defs = _defs(meta)
+    assert defs.skipped == ()
+    summary = adapter.apply_metadata(bv, meta, adapter.ApplyOptions(), defs)
+    assert summary.structs_not_defined == 0 and len(summary.rows()) == 12
+    skipped = ((1, "empty struct"), (2, "empty struct"), (3, "struct limit reached"),
+               (4, "field 'A' overlaps the previous field"))
+    go, bv, meta = _analyzed()
+    bn.LOG.clear()
+    summary = adapter.apply_metadata(bv, meta, adapter.ApplyOptions(), dataclasses.replace(_defs(meta),
+                                                                                          skipped=skipped))
+    assert summary.structs_not_defined == 4
+    assert summary.structs_not_defined_reasons == "empty struct: 2, invalid field layout: 1, struct limit reached: 1"
+    rows = dict(summary.rows())
+    assert rows["Struct types not defined (see the log)"] == \
+        "4 (empty struct: 2, invalid field layout: 1, struct limit reached: 1)"
+    assert ("warn", "2 struct types were not defined (invalid field layout: 1, struct limit reached: 1; at most "
+                    f"{adapter.MAX_STRUCTS} are defined)") in [(level, t) for level, t, _g in bn.LOG]
+    assert ("info", "2 empty struct types were not defined (they have no members)") in \
+        [(level, t) for level, t, _g in bn.LOG]
+    assert "Struct types not defined (see the log)" not in dict(summary.rows(adapter.ApplyOptions(define_types=False)))
+    # only empty structs: no warning
+    go, bv, meta = _analyzed()
+    bn.LOG.clear()
+    adapter.apply_metadata(bv, meta, adapter.ApplyOptions(), dataclasses.replace(_defs(meta), skipped=skipped[:2]))
+    assert not [t for level, t, _g in bn.LOG if level == "warn" and "struct types" in t]
+    # a cyclic struct alone: a warning without the limit note
+    adapter._note_skipped_structs(dataclasses.replace(_defs(meta), skipped=((9, "cyclic by-value struct dependency"),)),
+                                  adapter.ApplySummary())
+    assert ("warn", "1 struct types were not defined (cyclic by-value struct dependency: 1)") in \
+        [(level, t) for level, t, _g in bn.LOG]
+
+
+def test_reaching_the_code_reference_cap_is_logged():
+    go = synthetic_go("elf", "1.20", extra_types=True)
+    bv = view_from_synthetic(go)
+    hidden = go.types["main.Hidden"]
+    bv.add_fake_function(go.text)
+    bv.code_refs = [(go.text + 4, hidden), (go.text + 8, hidden)]
+    lo, hi = go.types_base, go.types_base + 0x2000
+    bn.LOG.clear()
+    assert list(adapter.code_ref_roots(bv, limit=7)(lo, hi)) == [hidden, hidden]
+    assert not [t for _l, t, _g in bn.LOG if "code references" in t]
+    assert list(adapter.code_ref_roots(bv, limit=2)(lo, hi)) == [hidden, hidden]
+    assert ("warn", "at least 2 code references point into the type region; only the first 2 are followed and "
+                    "more may exist") in [(level, t) for level, t, _g in bn.LOG]
+
+    def unbounded(addr, length=None):  # an older API without max_items returns everything; the loop still stops
+        return original(addr, length)
+
+    original = bv.get_code_refs
+    bv.get_code_refs = unbounded
+    bn.LOG.clear()
+    assert list(adapter.code_ref_roots(bv, limit=1)(lo, hi)) == [hidden]
+    assert [t for _l, t, _g in bn.LOG if "code references" in t] == [
+        "at least 1 code references point into the type region; only the first 1 are followed and more may exist"]

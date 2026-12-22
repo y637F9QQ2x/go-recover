@@ -408,3 +408,25 @@ def test_a_struct_queued_by_several_fields_is_skipped_once():
     limited = {0x1000 + i: _struct(0x1000 + i, f"main.S{i:03}", 8, [GoField("A", 0x10, 0)]) for i in range(5)}
     defs = build_c_definitions({0x10: i64, **limited, 0x60: ptr, 0x50: huge}, max_structs=0)
     assert len(defs.skipped) == len({addr for addr, _reason in defs.skipped})
+
+
+def test_skip_counts_group_the_reasons():
+    from go_recover.core.cgen import (CYCLIC_STRUCT, EMPTY_STRUCT, LAYOUT_FAILURE, STRUCT_LIMIT, STRUCT_TOO_LARGE,
+                                      CDefinitions)
+
+    i64 = _basic(0x10, Kind.Int64, "int64", 8)
+    overlap = _struct(0x100, "main.Bad", 16, [GoField("A", 0x10, 0), GoField("B", 0x10, 4)])
+    too_long = _struct(0x200, "main.Long", 8, [GoField("A", 0x10, 4)])
+    empty = _struct(0x300, "main.Empty", 0, [])
+    huge = _struct(0x400, "main.Huge", 1 << 30, [GoField("A", 0x10, 0)])
+    a = _struct(0x500, "main.A", 8, [GoField("B", 0x600, 0)])
+    b = _struct(0x600, "main.B", 8, [GoField("A", 0x500, 0)])
+    many = {0x1000 + i: _struct(0x1000 + i, f"main.S{i:03}", 8, [GoField("A", 0x10, 0)]) for i in range(4)}
+    types = {t.address: t for t in (i64, overlap, too_long, empty, huge, a, b)}
+    defs = build_c_definitions({**types, **many}, max_structs=7)
+    assert dict(defs.skip_counts()) == {LAYOUT_FAILURE: 2, EMPTY_STRUCT: 1, STRUCT_TOO_LARGE: 1, CYCLIC_STRUCT: 2,
+                                        STRUCT_LIMIT: 1}
+    counts = defs.skip_counts()
+    assert [c for _r, c in counts] == sorted((c for _r, c in counts), reverse=True)
+    assert counts[:2] == [(CYCLIC_STRUCT, 2), (LAYOUT_FAILURE, 2)]  # ties by reason
+    assert CDefinitions((), (), ()).skip_counts() == []

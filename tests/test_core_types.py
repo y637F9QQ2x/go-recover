@@ -1029,3 +1029,44 @@ def test_walk_types_stops_at_its_member_and_name_budgets():
     named, problem = walk_types(ctx, start, blob.end, max_name_chars=1)
     assert 0 < len(named) < len(found) and named == found[:len(named)]
     assert problem == "stopped after decoding 1 characters of names and tags"
+
+
+def test_collect_types_reuses_the_descriptors_the_sweep_validated(monkeypatch):
+    """A descriptor valid_descriptor accepted is not parsed again by collect_types; the result is the same."""
+    from go_recover.core import types as types_module
+    from go_recover.core.types import sweep_types, valid_descriptor
+
+    blob, t = _blob()
+    blob.struct("main.Hidden", 8, [("A", t["int"], 0)])
+    roots = list(t.values())
+    fresh = collect_types(_ctx(blob), roots)
+    ctx = _ctx(blob)
+    found = sweep_types(ctx)
+    assert set(roots) <= set(found)
+    calls = []
+    original = types_module.parse_type_at
+
+    def counting(context, addr):
+        calls.append(addr)
+        return original(context, addr)
+
+    monkeypatch.setattr(types_module, "parse_type_at", counting)
+    reused = collect_types(ctx, roots)
+    assert not set(calls) & set(found)  # every swept descriptor came from the memo
+    assert reused.types == fresh.types and reused.errors == fresh.errors
+    assert (reused.members, reused.name_chars, reused.failures) == (fresh.members, fresh.name_chars, fresh.failures)
+    # a valid descriptor is answered from the memo too, and a context with another layout starts empty
+    calls.clear()
+    assert valid_descriptor(ctx, found[0]) is ctx._valid[found[0]] and calls == []
+    assert ctx.with_layout(ctx.layout)._valid == {}
+
+
+def test_rejected_descriptors_are_not_memoized():
+    from go_recover.core.types import valid_descriptor
+
+    blob, t = _blob()
+    raw = bytearray(blob.bytes())
+    struct.pack_into("<Q", raw, t["int"] - BASE, 9)  # an int whose size is not the pointer size
+    ctx = TypeContext(bytes(raw), BASE, 0, 8, False, TypeLayout(), TEXT)
+    assert valid_descriptor(ctx, t["int"]) is None and t["int"] not in ctx._valid
+    assert valid_descriptor(ctx, BASE + 1) is None and not ctx._valid

@@ -105,19 +105,19 @@ Notes:
 
 Settings:
 
-| Setting | Default | Meaning |
-|---|---|---|
-| `go_recover.createFunctions` | true | Create a function at every pclntab entry in an executable segment that has none. |
-| `go_recover.renameFunctions` | true | Name functions after their Go symbol (only `sub_...` names are replaced). |
-| `go_recover.entryComments` | true | Comment each function entry with its Go source file and line. |
-| `go_recover.markNoReturn` | true | Mark runtime functions that never return as no-return. |
-| `go_recover.defineTypes` | true | Define the named Go struct types (and itab/iface structs) as user types. |
-| `go_recover.dataSymbols` | true | Name the pclntab, moduledata, build info, type descriptors and itabs. |
-| `go_recover.dataTypes` | true | Type the moduledata, pclntab header, function table, descriptors and itabs. Data you typed yourself is kept. |
-| `go_recover.scanTypes` | true | Also look for type descriptors that typelinks and itabs do not reach. |
-| `go_recover.maxTypes` | 200000 | Stop decoding type descriptors after this many (0 disables type recovery). |
-| `go_recover.showReport` | true | Show a Markdown report after recovery. |
-| `go_recover.autoRun` | false | Run Recover All when the initial analysis of a newly opened Go binary finishes (views recovered before are skipped). |
+| Setting | Title | Default | Meaning |
+|---|---|---|---|
+| `go_recover.createFunctions` | Create functions | true | Create a function at every pclntab entry in an executable segment that has none. |
+| `go_recover.renameFunctions` | Rename functions | true | Name functions after their Go symbol (only `sub_...` names are replaced). |
+| `go_recover.entryComments` | Source file comments | true | Comment each function entry with its Go source file and line. |
+| `go_recover.markNoReturn` | Mark no-return functions | true | Mark runtime functions that never return as no-return. |
+| `go_recover.defineTypes` | Define struct types | true | Define the named Go struct types (and itab/iface structs) as user types. |
+| `go_recover.dataSymbols` | Name runtime data | true | Name the pclntab, moduledata, build info, type descriptors and itabs. |
+| `go_recover.dataTypes` | Type runtime data | true | Type the moduledata, pclntab header, function table, descriptors and itabs. Data you typed yourself is kept. |
+| `go_recover.scanTypes` | Find unreferenced types | true | Also look for type descriptors that typelinks and itabs do not reach. |
+| `go_recover.maxTypes` | Maximum types | 200000 | Stop decoding type descriptors after this many (0 disables type recovery). |
+| `go_recover.showReport` | Show report | true | Show a Markdown report after recovery. |
+| `go_recover.autoRun` | Run automatically | false | Run Recover All when the initial analysis of a newly opened Go binary finishes (views recovered before are skipped). |
 
 ### Scripting
 
@@ -140,7 +140,9 @@ Source Lines ignores entries of a newer layout), `go_version`,
 `pclntab_version`, `pclntab_nfunc`, `text_start`, `text_sections` (only for
 several text sections), `moduledata`, `moduledata_layout`, `gofunc`,
 `types_from_scan`, `buildinfo`, and from the build info `main_package`,
-`main_module`, `main_version`, `dependencies` and `settings`.
+`main_module`, `main_version`, `dependencies` (at most 500 entries),
+`settings` (at most 256 entries), `dependencies_total` and `settings_total`
+(the full counts, so a script can tell whether the lists are complete).
 
 The parsers in `go_recover.core` work without Binary Ninja, for example on a
 file: `from go_recover.core.recover import analyze_file` and
@@ -163,6 +165,14 @@ chained fixups are applied; `arch="arm64"` picks a fat Mach-O slice).
   most 4096 line comments per function, the `maxTypes` setting, at most
   300,000 typed data variables per command, and at most 2 GiB of file-backed
   segment data per view (further segments are skipped with a log message).
+- At most 20,000 struct types are defined per command; a struct with more
+  than 4096 fields or larger than 64 MiB, an empty struct, a struct whose
+  fields overlap or a struct that contains itself by value is not defined.
+  The report's Changes table counts these by reason and the log names the
+  losses.
+- Find unreferenced types follows at most 200,000 code references into the
+  type region; a log message says when that cap is reached. The pclntab
+  search examines at most 16 candidate tables.
 
 ## Prior art
 

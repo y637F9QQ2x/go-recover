@@ -338,3 +338,13 @@ def test_textsectmap_problems_are_reported():
                               writable="w" in s.flags, executable="x" in s.flags) for s in go.sections])
     meta = analyze_image(cut)
     assert any("textsectmap is not mapped" in w for w in meta.warnings)
+
+
+def test_the_pclntab_candidate_cap_is_warned(monkeypatch):
+    from go_recover.core import recover
+
+    go = synthetic_go("elf", "1.20", payload=True, section_names=False)
+    assert not [w for w in analyze_file(go.data).warnings if "pclntab search stopped" in w]
+    monkeypatch.setattr(recover, "MAX_PCLNTAB_CANDIDATES", 1)
+    warnings = analyze_file(go.data).warnings
+    assert "the pclntab search stopped at 1 candidates; later candidates, if any, were not examined" in warnings

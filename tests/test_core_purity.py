@@ -117,6 +117,50 @@ def test_no_dangerous_code(path):
             assert node.id not in {"ExceptionGroup", "BaseExceptionGroup"}
 
 
+def _forbidden_os_name(name):
+    return name in FORBIDDEN_OS_CALLS or name.startswith(("exec", "spawn"))
+
+
+def _forbidden_os_uses(tree):
+    """Forbidden ``os`` functions reached in other forms than ``os.<name>(...)``.
+
+    Covers ``from os import system`` (and ``*``), an aliased module (``import os as o`` then ``o.system``) and
+    ``getattr(os, "system")`` with a constant name.  Returns ``(line, text)`` pairs.
+    """
+    aliases = {"os"}
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            aliases |= {a.asname or a.name for a in node.names if a.name == "os"}
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "os":
+            found += [(node.lineno, f"from os import {a.name}") for a in node.names
+                      if a.name == "*" or _forbidden_os_name(a.name)]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in aliases \
+                and _forbidden_os_name(node.attr):
+            found.append((node.lineno, f"{node.value.id}.{node.attr}"))
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr" \
+                and len(node.args) >= 2 and isinstance(node.args[0], ast.Name) and node.args[0].id in aliases \
+                and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str) \
+                and _forbidden_os_name(node.args[1].value):
+            found.append((node.lineno, f"getattr({node.args[0].id}, {node.args[1].value!r})"))
+    return found
+
+
+@pytest.mark.parametrize("path", SOURCES + [ENTRY], ids=lambda p: str(p.relative_to(ROOT)))
+def test_no_forbidden_os_calls_in_any_form(path):
+    assert _forbidden_os_uses(parse(path)) == []
+
+
+def test_the_os_call_check_finds_every_form():
+    sample = ast.parse("import os as o\nfrom os import system, path\nfrom os import *\no.popen('x')\n"
+                       "getattr(o, 'unlink')('f')\nos.spawnv(0, 'a', [])\nf = os.remove\no.path.join('a')\n"
+                       "getattr(o, 'getcwd')()\n")
+    assert sorted(_forbidden_os_uses(sample)) == [
+        (2, "from os import system"), (3, "from os import *"), (4, "o.popen"), (5, "getattr(o, 'unlink')"),
+        (6, "os.spawnv"), (7, "os.remove")]
+
+
 def test_core_has_no_module_level_mutable_state():
     """Core modules may define constants, but no module-level lists/dicts/sets that code mutates."""
     for path in CORE:

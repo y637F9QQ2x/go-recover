@@ -366,6 +366,9 @@ class TypeContext:
     #: Decoded names by offset (see :data:`NAME_CACHE_CHARS`); per instance, so a new layout starts empty.
     _names: Dict[int, GoName] = field(default_factory=dict, init=False, repr=False, compare=False)
     _name_chars: List[int] = field(default_factory=lambda: [0], init=False, repr=False, compare=False)
+    #: Descriptors :func:`valid_descriptor` accepted, by address; :func:`collect_types` reuses them instead of
+    #: parsing them again.  Per instance, so a context with another layout starts empty.
+    _valid: Dict[int, "GoType"] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "reader", ByteReader(self.data, big_endian=self.big_endian, ptrsize=self.ptrsize))
@@ -821,7 +824,9 @@ def collect_types(ctx: TypeContext, roots: Iterable[int], *, max_types: int = MA
         if should_cancel is not None and steps % 1024 == 0 and should_cancel():
             raise AnalysisCancelled("type recovery cancelled")
         try:
-            parsed = parse_type_at(ctx, addr)
+            parsed = ctx._valid.get(addr)  # validated (and so parsed) by the type region sweep already
+            if parsed is None:
+                parsed = parse_type_at(ctx, addr)
         except ParseError as exc:
             if len(errors) < MAX_ERRORS:
                 errors[addr] = str(exc)
@@ -1224,6 +1229,9 @@ def valid_descriptor(ctx: TypeContext, addr: int) -> Optional[GoType]:
     ``ptrToThis`` inside the type region and element/key/field types that
     are descriptor-aligned addresses inside the type region.
     """
+    known = ctx._valid.get(addr)
+    if known is not None:
+        return known
     try:
         offset = ctx.offset_of(addr, header_size(ctx.ptrsize))
     except ParseError:
@@ -1247,6 +1255,7 @@ def valid_descriptor(ctx: TypeContext, addr: int) -> Optional[GoType]:
             return None
     if parsed.kind == Kind.Array and parsed.elem is None:
         return None
+    ctx._valid[addr] = parsed
     return parsed
 
 

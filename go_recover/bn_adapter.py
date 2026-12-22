@@ -10,7 +10,7 @@ from typing import Callable, Dict, Iterable, Iterator, List, Mapping, Optional, 
 
 import binaryninja as bn
 
-from .core.cgen import CDefinitions
+from .core.cgen import EMPTY_STRUCT, MAX_STRUCTS, STRUCT_LIMIT, CDefinitions
 from .core.errors import AnalysisCancelled
 from .core.image import MemoryImage, Region
 from .core.names import (is_default_function_name, is_noreturn, itab_symbol, qualified_type_name, sanitize_symbol,
@@ -218,9 +218,14 @@ def code_ref_roots(bv, limit: int = MAX_CODE_REFS) -> Callable[[int, int], Itera
             found = refs(lo, hi - lo, max_items=limit)
         except TypeError:  # an API without max_items
             found = refs(lo, hi - lo)
-        for count, ref in enumerate(found):
-            if count >= limit:
+        read = 0
+        for ref in found:
+            if read >= limit:
                 break
+            read += 1
+            if read == limit:  # the query is capped too, so reaching the cap means more may exist
+                log("warn", f"at least {limit} code references point into the type region; only the first "
+                            f"{limit} are followed and more may exist")
             key = getattr(ref, "address", None)
             if key is None or key in seen:
                 continue
@@ -268,6 +273,11 @@ class ApplySummary:
     data_symbols: int = 0
     data_vars: int = 0
     data_vars_kept: int = 0
+    #: Data variables not typed because :data:`MAX_DATA_VARS` was reached.
+    data_vars_capped: int = 0
+    #: Named structs (and structs they use) that got no C type, and why (``reason: count, ...``).
+    structs_not_defined: int = 0
+    structs_not_defined_reasons: str = ""
     errors: int = 0
     cancelled: bool = False
     reverted: bool = False
@@ -293,6 +303,12 @@ class ApplySummary:
         add(on.data_symbols, "Data symbols named", self.data_symbols)
         add(on.data_types, "Data variables typed", self.data_vars)
         add(on.data_types, "Data variables left as the user typed them", self.data_vars_kept)
+        if on.define_types and self.structs_not_defined:
+            rows.append(("Struct types not defined (see the log)",
+                         f"{self.structs_not_defined} ({self.structs_not_defined_reasons})"))
+        if on.data_types and self.data_vars_capped:
+            rows.append((f"Data variables not typed (limit of {MAX_DATA_VARS} reached)",
+                         f"at least {self.data_vars_capped}"))
         rows.append((f"Errors (see the log; the first {MAX_LOGGED_ERRORS} are listed)", str(self.errors)))
         return rows
 
@@ -584,6 +600,10 @@ class _DataTyper:
         if type_obj is None:
             return
         if self.summary.data_vars + self.summary.data_vars_kept >= MAX_DATA_VARS:
+            if not self.summary.data_vars_capped:
+                log("warn", f"{MAX_DATA_VARS} data variables were typed; the rest are left untyped "
+                            "(the report counts them)")
+            self.summary.data_vars_capped += 1
             return
         self.tick()
         try:
@@ -689,6 +709,23 @@ def _method_refs(bv, t, addr: int, summary: ApplySummary, typer: Optional[_DataT
                     _error(summary, f"could not add the method reference to {target:#x}: {exc}")
 
 
+def _note_skipped_structs(defs: CDefinitions, summary: ApplySummary) -> None:
+    """Count and log the structs ``build_c_definitions`` left out (empty structs are no loss: info only)."""
+    counts = defs.skip_counts()
+    if not counts:
+        return
+    summary.structs_not_defined = sum(count for _reason, count in counts)
+    summary.structs_not_defined_reasons = ", ".join(f"{reason}: {count}" for reason, count in counts)
+    lost = [(reason, count) for reason, count in counts if reason != EMPTY_STRUCT]
+    if lost:
+        detail = ", ".join(f"{reason}: {count}" for reason, count in lost)
+        limit = f"; at most {MAX_STRUCTS} are defined" if any(r == STRUCT_LIMIT for r, _c in lost) else ""
+        log("warn", f"{sum(c for _r, c in lost)} struct types were not defined ({detail}{limit})")
+    empty = sum(count for reason, count in counts if reason == EMPTY_STRUCT)
+    if empty:
+        log("info", f"{empty} empty struct types were not defined (they have no members)")
+
+
 def _apply_struct_vars(bv, meta: GoMetadata, defs: CDefinitions) -> None:
     """Give the moduledata and pclntab header their own recovered struct types, when present."""
     wanted = []
@@ -743,6 +780,7 @@ def apply_metadata(bv, meta: GoMetadata, options: ApplyOptions, defs: Optional[C
                     if progress is not None:
                         progress(f"Defining {len(defs.structs)} struct types")
                     define_types(bv, defs, summary, cancelled)
+                    _note_skipped_structs(defs, summary)
                 _check_cancel(cancelled)
                 if options.data_types:
                     if progress is not None:

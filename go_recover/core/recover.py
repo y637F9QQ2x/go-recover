@@ -428,6 +428,8 @@ def _magic_candidates(image: MemoryImage, ctx: _Context) -> List[_Choice]:
         for header in iter_pclntab_candidates(run.data, base=run.start, check=ctx.check):
             found.append(_Choice(header, run.data, header.offset, run.start + header.offset))
             if len(found) >= MAX_PCLNTAB_CANDIDATES:
+                ctx.warn(f"the pclntab search stopped at {MAX_PCLNTAB_CANDIDATES} candidates; later candidates, "
+                         "if any, were not examined")
                 return found
     return found
 

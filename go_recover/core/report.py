@@ -41,6 +41,8 @@ COMMENT_PREFIX = "[go-recover]"
 MAX_CELL = 512
 MAX_ROWS = 2000
 TOP_PACKAGES = 30
+#: At most this many build settings are kept in :func:`metadata_summary` (``settings_total`` gives the count).
+MAX_SUMMARY_SETTINGS = 256
 #: Version of the :func:`metadata_export` layout.
 EXPORT_FORMAT = 1
 #: Version of the :func:`metadata_summary` layout (stored in the view metadata as ``format``).
@@ -180,6 +182,8 @@ def buildinfo_markdown(info: BuildInfo, *, heading: str = "##", title: bool = Tr
     if info.settings_list:
         lines += ["", f"{heading}# Build settings ({len(info.settings_list)})", "", "| Key | Value |", "|---|---|"]
         lines += [f"| {md_escape(k)} | {md_escape(v)} |" for k, v in info.settings_list[:MAX_ROWS]]
+        if len(info.settings_list) > MAX_ROWS:
+            lines.append(f"\n{len(info.settings_list) - MAX_ROWS} more build settings are not shown.")
     if info.deps:
         lines += ["", f"{heading}# Dependencies ({len(info.deps)})", "", "| Module | Version | Sum | Replaced by |",
                   "|---|---|---|---|"]
@@ -239,7 +243,11 @@ def metadata_plaintext(meta: GoMetadata, title: str = "Go metadata", *,
         lines += ["", f"Main package: {sanitize_symbol(info.path or '-')}",
                   f"Main module: {sanitize_symbol(_module_cell(info.main))}"]
         lines += [f"build {sanitize_symbol(k)}={sanitize_symbol(v)}" for k, v in info.settings_list[:MAX_ROWS]]
+        if len(info.settings_list) > MAX_ROWS:
+            lines.append(f"({len(info.settings_list) - MAX_ROWS} more build settings are not shown)")
         lines += [f"dep {sanitize_symbol(_module_cell(d))}" for d in info.deps[:MAX_ROWS]]
+        if len(info.deps) > MAX_ROWS:
+            lines.append(f"({len(info.deps) - MAX_ROWS} more dependencies are not shown)")
     for warning in meta.warnings:
         lines.append(f"warning: {sanitize_symbol(warning)}")
     if not meta.is_go:
@@ -257,6 +265,8 @@ def buildinfo_plaintext(info: BuildInfo) -> str:
     if info.settings_list:
         lines += ["", f"Build settings ({len(info.settings_list)}):"]
         lines += [f"  {sanitize_symbol(k)}={sanitize_symbol(v)}" for k, v in info.settings_list[:MAX_ROWS]]
+        if len(info.settings_list) > MAX_ROWS:
+            lines.append(f"  ({len(info.settings_list) - MAX_ROWS} more build settings are not shown)")
     if info.deps:
         lines += ["", f"Dependencies ({len(info.deps)}):"]
         for dep in info.deps[:MAX_ROWS]:
@@ -333,6 +343,9 @@ def metadata_summary(meta: GoMetadata, *, max_deps: int = 500) -> Dict[str, obje
     """A compact dict of strings, integers and lists (suitable for Binary Ninja metadata).
 
     ``format`` is :data:`SUMMARY_FORMAT`; readers ignore entries of a newer format.
+    With build info, ``dependencies`` holds at most ``max_deps`` entries and
+    ``settings`` at most :data:`MAX_SUMMARY_SETTINGS`; ``dependencies_total``
+    and ``settings_total`` give the full counts.
     """
     summary: Dict[str, object] = {
         "format": SUMMARY_FORMAT,
@@ -358,7 +371,10 @@ def metadata_summary(meta: GoMetadata, *, max_deps: int = 500) -> Dict[str, obje
         summary["main_version"] = sanitize_symbol(info.main.version) if info.main is not None else ""
         summary["dependencies"] = [sanitize_symbol(f"{d.path}@{d.version}") for d in info.deps[:max_deps]]
         summary["settings"] = {sanitize_symbol(k, 256): sanitize_symbol(v, MAX_CELL)
-                               for k, v in list(info.settings.items())[:256]}
+                               for k, v in list(info.settings.items())[:MAX_SUMMARY_SETTINGS]}
+        # the lists above are capped: the totals tell a reader whether it got all of them
+        summary["dependencies_total"] = len(info.deps)
+        summary["settings_total"] = len(info.settings)
     if meta.buildinfo_address is not None:
         summary["buildinfo"] = meta.buildinfo_address
     summary["decoded"] = sorted(meta.decoded)

@@ -39,6 +39,13 @@ __all__ = ["CDefinitions", "CMember", "CStruct", "CTypedef", "HELPER_NAMES", "bu
 MAX_STRUCTS = 20_000
 MAX_MEMBERS = 4096
 MAX_STRUCT_SIZE = 1 << 26
+#: Reasons :func:`build_c_definitions` gives for a struct it does not define (besides layout failures).
+STRUCT_LIMIT = "struct limit reached"
+STRUCT_TOO_LARGE = "struct too large"
+EMPTY_STRUCT = "empty struct"
+CYCLIC_STRUCT = "cyclic by-value struct dependency"
+LAYOUT_FAILURE = "invalid field layout"
+SKIP_REASONS = (STRUCT_LIMIT, STRUCT_TOO_LARGE, EMPTY_STRUCT, CYCLIC_STRUCT)
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SIGNED = {1: "int8_t", 2: "int16_t", 4: "int32_t", 8: "int64_t"}
 _UNSIGNED = {1: "uint8_t", 2: "uint16_t", 4: "uint32_t", 8: "uint64_t"}
@@ -101,6 +108,18 @@ class CDefinitions:
     itab_structs: Tuple[CStruct, ...] = ()
     #: ``(interface type address, itab struct name)``.
     itab_types: Tuple[Tuple[int, str], ...] = ()
+
+    def skip_counts(self) -> List[Tuple[str, int]]:
+        """How many structs were not defined, per reason (most frequent first, ties by reason).
+
+        Layout failures (overlapping fields, fields past the struct size) are
+        grouped as :data:`LAYOUT_FAILURE`.
+        """
+        counts: Dict[str, int] = {}
+        for _addr, reason in self.skipped:
+            key = reason if reason in SKIP_REASONS else LAYOUT_FAILURE
+            counts[key] = counts.get(key, 0) + 1
+        return sorted(counts.items(), key=lambda item: (-item[1], item[0]))
 
     @property
     def names(self) -> Tuple[str, ...]:
@@ -419,11 +438,11 @@ def build_c_definitions(types: Mapping[int, GoType], ptrsize: int = 8, *, quoted
         if t.address in chosen or t.address in rejected:
             continue
         if len(selected) >= max_structs:
-            reason = "struct limit reached"
+            reason = STRUCT_LIMIT
         elif t.size > MAX_STRUCT_SIZE or len(t.fields) > MAX_MEMBERS:
-            reason = "struct too large"
+            reason = STRUCT_TOO_LARGE
         elif t.size == 0:
-            reason = "empty struct"
+            reason = EMPTY_STRUCT
         else:
             reason = ""
         if reason:
@@ -601,5 +620,5 @@ def _topological(structs: Dict[int, CStruct], deps: Dict[int, Set[int]],
     done = {s.go_type for s in ordered}
     for addr in sorted(structs):
         if addr not in done:
-            skipped.append((addr, "cyclic by-value struct dependency"))
+            skipped.append((addr, CYCLIC_STRUCT))
     return ordered

@@ -226,3 +226,41 @@ def test_package_counts_of_repeated_names():
         ["main.f", "main.f", "pkg/x.(*T).M[go.shape.int]", "pkg/x.(*T).M[go.shape.int]", "main.g", "go:buildid"]))
     md = metadata_markdown(GoMetadata(go_version="go1.22.0", functions=functions))
     assert "| main | 3 |" in md and "| pkg/x | 2 |" in md and "| \\(compiler generated\\) | 1 |" in md
+
+
+def test_truncated_build_settings_and_dependencies_say_how_many_are_not_shown():
+    from go_recover.core.report import MAX_ROWS, buildinfo_plaintext
+
+    settings = tuple((f"k{i}", "v") for i in range(MAX_ROWS + 3))
+    deps = tuple(Module(f"m{i}", "v1") for i in range(MAX_ROWS + 4))
+    info = BuildInfo("go1.21", deps=deps, settings=dict(settings), settings_list=settings)
+    md = buildinfo_markdown(info)
+    assert "3 more build settings are not shown." in md and "4 more dependencies are not shown." in md
+    assert f"| k{MAX_ROWS - 1} | v |" in md and f"| k{MAX_ROWS} | v |" not in md
+    text = buildinfo_plaintext(info)
+    assert "  (3 more build settings are not shown)" in text and "  (4 more dependencies are not shown)" in text
+    meta = GoMetadata(buildinfo=info)
+    plain = metadata_plaintext(meta)
+    assert "(3 more build settings are not shown)" in plain and "(4 more dependencies are not shown)" in plain
+    assert f"build k{MAX_ROWS - 1}=v" in plain and f"build k{MAX_ROWS}=v" not in plain
+    # nothing is said when everything fits
+    small = BuildInfo("go1.21", deps=deps[:2], settings=dict(settings[:2]), settings_list=settings[:2])
+    for out in (buildinfo_markdown(small), buildinfo_plaintext(small), metadata_plaintext(GoMetadata(buildinfo=small))):
+        assert "not shown" not in out
+
+
+def test_summary_tells_the_full_counts_of_its_capped_lists():
+    from go_recover.core.report import MAX_SUMMARY_SETTINGS
+
+    settings = tuple((f"k{i}", "v") for i in range(MAX_SUMMARY_SETTINGS + 10))
+    deps = tuple(Module(f"m{i}", "v1") for i in range(600))
+    meta = GoMetadata(buildinfo=BuildInfo("go1.21", deps=deps, settings=dict(settings), settings_list=settings))
+    summary = metadata_summary(meta)
+    assert len(summary["dependencies"]) == 500 and summary["dependencies_total"] == 600
+    assert len(summary["settings"]) == MAX_SUMMARY_SETTINGS and summary["settings_total"] == MAX_SUMMARY_SETTINGS + 10
+    assert summary["format"] == 1
+    whole = metadata_summary(meta, max_deps=1 << 16)
+    assert len(whole["dependencies"]) == whole["dependencies_total"] == 600
+    complete = metadata_summary(analyze_file(synthetic_go("pe", "1.18").data))
+    assert complete["dependencies_total"] == len(complete["dependencies"]) == 2
+    assert complete["settings_total"] == len(complete["settings"])
