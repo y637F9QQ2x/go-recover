@@ -366,8 +366,10 @@ class TypeContext:
     #: Decoded names by offset (see :data:`NAME_CACHE_CHARS`); per instance, so a new layout starts empty.
     _names: Dict[int, GoName] = field(default_factory=dict, init=False, repr=False, compare=False)
     _name_chars: List[int] = field(default_factory=lambda: [0], init=False, repr=False, compare=False)
-    #: Descriptors :func:`valid_descriptor` accepted, by address; :func:`collect_types` reuses them instead of
-    #: parsing them again.  Per instance, so a context with another layout starts empty.
+    #: Descriptors :func:`sweep_type_region` accepted within its member and name budgets, by address;
+    #: :func:`valid_descriptor` and :func:`collect_types` reuse them instead of parsing them again.  Only the
+    #: budgeted sweep fills it, so it holds no more than one sweep may decode.  Per instance, so a context with
+    #: another layout starts empty.
     _valid: Dict[int, "GoType"] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -1255,7 +1257,6 @@ def valid_descriptor(ctx: TypeContext, addr: int) -> Optional[GoType]:
             return None
     if parsed.kind == Kind.Array and parsed.elem is None:
         return None
-    ctx._valid[addr] = parsed
     return parsed
 
 
@@ -1311,6 +1312,8 @@ def sweep_type_region(ctx: TypeContext, *, max_types: int = MAX_TYPES,
                 chars += _referenced_chars(parsed)
                 if work > budget or chars > name_budget:
                     return found, True
+                # memoize only what fits the budgets, so the memo never holds more than one sweep may decode
+                ctx._valid[addr] = parsed
                 offset += hdr
                 continue
         offset += p

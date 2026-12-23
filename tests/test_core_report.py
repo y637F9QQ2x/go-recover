@@ -264,3 +264,18 @@ def test_summary_tells_the_full_counts_of_its_capped_lists():
     complete = metadata_summary(analyze_file(synthetic_go("pe", "1.18").data))
     assert complete["dependencies_total"] == len(complete["dependencies"]) == 2
     assert complete["settings_total"] == len(complete["settings"])
+
+
+def test_summary_settings_keys_that_sanitize_alike_are_all_kept():
+    """Long keys with one prefix, and a key that escapes to another key's text, keep distinct summary keys."""
+    prefix = "x" * 300
+    settings = {prefix + "a": "1", prefix + "b": "2", prefix + "c": "3", "\x01": "4", "\\x01": "5"}
+    meta = GoMetadata(buildinfo=BuildInfo("go1.21", settings=settings, settings_list=tuple(settings.items())))
+    summary = metadata_summary(meta)
+    stored = summary["settings"]
+    assert len(stored) == summary["settings_total"] == 5
+    assert sorted(stored.values()) == ["1", "2", "3", "4", "5"]
+    assert all(len(key) <= 256 for key in stored)
+    assert stored["x" * 253 + "..."] == "1" and stored["x" * 249 + "... (2)"] == "2"
+    assert stored["x" * 249 + "... (3)"] == "3"
+    assert stored["\\x01"] == "4" and stored["\\x01 (2)"] == "5"

@@ -1070,3 +1070,38 @@ def test_rejected_descriptors_are_not_memoized():
     ctx = TypeContext(bytes(raw), BASE, 0, 8, False, TypeLayout(), TEXT)
     assert valid_descriptor(ctx, t["int"]) is None and t["int"] not in ctx._valid
     assert valid_descriptor(ctx, BASE + 1) is None and not ctx._valid
+
+
+def _shared_field_array_blob(copies: int, fields: int = 40):
+    """``main.Big`` with ``fields`` int fields and ``copies`` struct descriptors that all point at its field array."""
+    blob, t = _blob()
+    big = blob.struct("main.Big", 8 * fields, [(f"F{i}", t["int"], 8 * i) for i in range(fields)])
+    p = blob.ptrsize
+    at = big - blob.base + header_size(p) + p  # the field array pointer follows the package path pointer
+    fields_at = int.from_bytes(blob.buf[at:at + p], "little")
+    pkg = blob.base + blob.name("main", exported=False)
+    shared = []
+    for i in range(copies):
+        data = blob._common("Struct", 8 * fields, f"main.Shared{i}")
+        data += blob._word(pkg) + blob._word(fields_at) + blob._word(fields) + blob._word(fields)
+        shared.append(blob._place(data, f"main.Shared{i}"))
+    return blob, big, shared
+
+
+def test_valid_descriptor_outside_the_sweep_does_not_grow_the_memo():
+    """Only the budgeted sweep fills the memo: data pointer and code reference candidates stay unmemoized."""
+    from go_recover.core.types import _member_count, sweep_type_region, valid_descriptor
+
+    blob, big, shared = _shared_field_array_blob(50)
+    ctx = _ctx(blob)
+    assert all(valid_descriptor(ctx, addr) is not None for addr in shared)
+    assert not ctx._valid  # outside a sweep nothing is retained
+    budget = 100
+    found, capped = sweep_type_region(ctx, max_members=budget)
+    assert capped and set(shared) - set(found)
+    # what the pointer scan and the caller roots validate after a capped sweep
+    assert all(valid_descriptor(ctx, addr) is not None for addr in shared)
+    assert sum(_member_count(parsed) for parsed in ctx._valid.values()) <= budget
+    assert set(ctx._valid) < set(found)  # the descriptor that crossed the budget is not memoized either
+    whole, capped = sweep_type_region(ctx)
+    assert not capped and set(shared) <= set(ctx._valid) and big in ctx._valid

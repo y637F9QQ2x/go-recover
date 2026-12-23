@@ -783,6 +783,60 @@ def test_capped_type_sweep_and_pointer_scan_are_reported(monkeypatch):
             "pointers past that cap were not checked" in warnings)
 
 
+def test_data_pointer_and_code_reference_candidates_have_a_member_budget(monkeypatch):
+    """Descriptors that share one field array, referenced from data and code, decode at most one member budget."""
+    from go_recover.core import recover
+    from go_recover.core import types as types_module
+    from go_recover.core.moduledata import ModuleData
+    from go_recover.core.recover import _Context, _extra_candidates
+    from go_recover.core.types import TypeContext, TypeLayout, _member_count
+    from gofixtures import TypeBlob, sample_types
+
+    blob = TypeBlob(TYPES_AT)
+    types = sample_types(blob)
+    big = blob.struct("main.Big", 8 * 40, [(f"F{i}", types["int"], 8 * i) for i in range(40)])
+    fields_at = struct.unpack_from("<Q", blob.buf, big - blob.base + 48 + 8)[0]
+    pkg = blob.base + blob.name("main", exported=False)
+    shared = []
+    for i in range(50):  # 50 descriptors of 40 members each, all on the field array of main.Big
+        data = blob._common("Struct", 8 * 40, f"main.Shared{i}")
+        data += blob._word(pkg) + blob._word(fields_at) + blob._word(40) + blob._word(40)
+        shared.append(blob._place(data, f"main.Shared{i}"))
+    pointers = b"".join(struct.pack("<Q", addr) for addr in shared)
+    image = MemoryImage([Region(TYPES_AT, blob.bytes()), Region(0x500000, pointers)])
+    md = ModuleData(0, 0x700000, "go1.20", 8, False, 0, text=TEXT_AT, types=blob.base, etypes=blob.end)
+    options = RecoverOptions(scan_types=True, max_types=2)  # the sweep stops early and leaves them to the scan
+
+    def roots(lo, hi):
+        return iter(shared)
+
+    def run():
+        tctx = TypeContext(blob.bytes(), blob.base, 0, 8, False, TypeLayout(), TEXT_AT)
+        decoded = []
+        original = types_module.parse_type_at
+
+        def counting(context, addr):
+            parsed = original(context, addr)
+            if addr in shared:
+                decoded.append(_member_count(parsed))
+            return parsed
+        monkeypatch.setattr(types_module, "parse_type_at", counting)
+        ctx = _Context(None, None)
+        found = _extra_candidates(image, tctx, md, options, roots, ctx)
+        monkeypatch.setattr(types_module, "parse_type_at", original)
+        return found, sum(decoded), ctx.all_warnings()
+
+    found, members, warnings = run()
+    assert set(shared) <= set(found) and members == 50 * 40
+    assert not any("member budget" in w for w in warnings)
+    monkeypatch.setattr(recover, "member_budget", lambda max_types: 200)
+    found, members, warnings = run()
+    assert len(set(shared) & set(found)) == 5  # 0, 41, 82, 123 and 164 claimed members were below the budget
+    assert members <= 200 + 40
+    assert ("the data pointer and code reference check stopped after its member budget of 200; at least 90 "
+            "candidates were not checked" in warnings)
+
+
 def test_unreadable_container_headers_and_container_notes_are_reported(monkeypatch):
     from go_recover.core import recover
 

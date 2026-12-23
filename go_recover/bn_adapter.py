@@ -601,8 +601,9 @@ class _DataTyper:
             return
         if self.summary.data_vars + self.summary.data_vars_kept >= MAX_DATA_VARS:
             if not self.summary.data_vars_capped:
-                log("warn", f"{MAX_DATA_VARS} data variables were typed; the rest are left untyped "
-                            "(the report counts them)")
+                log("warn", f"{MAX_DATA_VARS} data variables were typed or kept as the user typed them "
+                            f"({self.summary.data_vars} typed, {self.summary.data_vars_kept} kept); the rest are "
+                            "left untyped (the report counts them)")
             self.summary.data_vars_capped += 1
             return
         self.tick()

@@ -341,11 +341,30 @@ def test_the_data_variable_cap_is_counted_logged_once_and_reported(monkeypatch):
     capped = adapter.apply_metadata(bv, meta, adapter.ApplyOptions(define_types=False), None)
     assert capped.data_vars == 5 and capped.data_vars_capped == total - 5 > 0
     warnings = [t for level, t, _g in bn.LOG if level == "warn" and "data variables were typed" in t]
-    assert warnings == ["5 data variables were typed; the rest are left untyped (the report counts them)"]
+    assert warnings == ["5 data variables were typed or kept as the user typed them (5 typed, 0 kept); the rest "
+                        "are left untyped (the report counts them)"]
     rows = dict(capped.rows())
     assert rows["Data variables not typed (limit of 5 reached)"] == f"at least {total - 5}"
     off = dict(capped.rows(adapter.ApplyOptions(data_types=False)))
     assert not [k for k in off if k.startswith("Data variables not typed")]
+
+
+def test_the_data_variable_cap_warning_counts_the_variables_kept_as_the_user_typed_them(monkeypatch):
+    go, bv, meta = _analyzed()
+    adapter.apply_metadata(bv, meta, adapter.ApplyOptions(define_types=False), None)
+    typed = list(bv.data_vars)
+    assert len(typed) > 5
+    go, bv, meta = _analyzed()
+    mine = bn.Type("struct", 8, "struct mine")
+    for addr in typed:  # every variable the plugin would type is already typed by the user
+        bv.data_vars[addr] = bn.DataVariable(addr, mine, False)
+    bn.LOG.clear()
+    monkeypatch.setattr(adapter, "MAX_DATA_VARS", 5)
+    capped = adapter.apply_metadata(bv, meta, adapter.ApplyOptions(define_types=False), None)
+    assert capped.data_vars == 0 and capped.data_vars_kept == 5 and capped.data_vars_capped > 0
+    warnings = [t for level, t, _g in bn.LOG if level == "warn" and "data variables were typed" in t]
+    assert warnings == ["5 data variables were typed or kept as the user typed them (0 typed, 5 kept); the rest "
+                        "are left untyped (the report counts them)"]
 
 
 def test_structs_that_get_no_c_type_are_counted_and_logged():

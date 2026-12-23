@@ -339,6 +339,25 @@ def _mod_token(text: str) -> str:
     return "".join(out)
 
 
+def _summary_settings(settings: Dict[str, str]) -> Dict[str, str]:
+    """The first :data:`MAX_SUMMARY_SETTINGS` build settings with sanitized keys of at most 256 characters.
+
+    Distinct keys can sanitize to the same text (truncation, escaping): a
+    repeated key gets the first free `` (2)``, `` (3)``, ... suffix, so no
+    kept setting is lost and the dict holds ``min(settings_total, MAX_SUMMARY_SETTINGS)`` entries.
+    """
+    out: Dict[str, str] = {}
+    for key, value in list(settings.items())[:MAX_SUMMARY_SETTINGS]:
+        stored = sanitize_symbol(key, 256)
+        n = 1
+        while stored in out:
+            n += 1
+            suffix = f" ({n})"
+            stored = sanitize_symbol(key, 256 - len(suffix)) + suffix
+        out[stored] = sanitize_symbol(value, MAX_CELL)
+    return out
+
+
 def metadata_summary(meta: GoMetadata, *, max_deps: int = 500) -> Dict[str, object]:
     """A compact dict of strings, integers and lists (suitable for Binary Ninja metadata).
 
@@ -370,8 +389,7 @@ def metadata_summary(meta: GoMetadata, *, max_deps: int = 500) -> Dict[str, obje
         summary["main_module"] = sanitize_symbol(info.module_path)
         summary["main_version"] = sanitize_symbol(info.main.version) if info.main is not None else ""
         summary["dependencies"] = [sanitize_symbol(f"{d.path}@{d.version}") for d in info.deps[:max_deps]]
-        summary["settings"] = {sanitize_symbol(k, 256): sanitize_symbol(v, MAX_CELL)
-                               for k, v in list(info.settings.items())[:MAX_SUMMARY_SETTINGS]}
+        summary["settings"] = _summary_settings(info.settings)
         # the lists above are capped: the totals tell a reader whether it got all of them
         summary["dependencies_total"] = len(info.deps)
         summary["settings_total"] = len(info.settings)

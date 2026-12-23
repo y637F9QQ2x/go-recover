@@ -43,9 +43,9 @@ from .moduledata import (MIN_SCORE, ModuleData, TextMap, moduledata_candidates, 
 from .pclntab import PclnHeader, PclnTab, PclnVersion, iter_pclntab_candidates, parse_pclntab, \
     parse_pclntab_header
 from .types import (MAX_TYPES, NAME_CHAR_BUDGET, GoItab, GoType, Kind, TypeContext, TypeLayout, collect_types,
-                    detect_map_layout, detect_type_layout, member_budget, parse_itab, parse_typelinks, pointers_into,
-                    sweep_type_region, valid_descriptor, walk_itabs, walk_types)
-from .types import _claimed_members, _crossed
+                    detect_map_layout, detect_type_layout, header_size, member_budget, parse_itab, parse_typelinks,
+                    pointers_into, sweep_type_region, valid_descriptor, walk_itabs, walk_types)
+from .types import _claimed_members, _crossed, _quick_header
 
 __all__ = [
     "PARTS",
@@ -765,15 +765,31 @@ def _extra_candidates(image: MemoryImage, tctx: TypeContext, md: ModuleData, opt
                  "and more may follow")
     found: Set[int] = set(swept)
     lo, hi = md.types, md.etypes
-    checked = work = scans_capped = 0
+    checked = work = scans_capped = unchecked = 0
+    # the data pointer and code reference candidates decode members too: they get a member budget of their own
+    budget = member_budget(options.max_types)
 
-    def costly(addr: int) -> None:
-        """Poll also by claimed work: a candidate can decode 65535 members before it fails."""
-        nonlocal work
+    def costly(addr: int) -> bool:
+        """Count the members ``addr`` claims; False (do not validate it) once the member budget is spent.
+
+        Poll also by claimed work: a candidate can decode 65535 members before it fails.  A candidate whose
+        header fails the quick check costs nothing: :func:`valid_descriptor` rejects it before decoding.
+        """
+        nonlocal work, unchecked
+        try:
+            decodes = not addr % md.ptrsize and _quick_header(tctx, tctx.offset_of(addr, header_size(md.ptrsize)))
+        except ParseError:
+            decodes = False
+        if not decodes:
+            return True
+        if work > budget:
+            unchecked += 1
+            return False
         before = work
         work += 1 + _claimed_members(tctx, addr)
         if _crossed(before, work):
             ctx.check()
+        return True
     for region in image.regions:
         if region.executable:
             continue
@@ -793,10 +809,8 @@ def _extra_candidates(image: MemoryImage, tctx: TypeContext, md: ModuleData, opt
                 checked += 1
                 if checked % _CANDIDATE_STEP == 0:
                     ctx.check()
-                if addr not in found:
-                    costly(addr)
-                    if valid_descriptor(tctx, addr) is not None:
-                        found.add(addr)
+                if addr not in found and costly(addr) and valid_descriptor(tctx, addr) is not None:
+                    found.add(addr)
     if scans_capped:
         ctx.warn(f"the data pointer scan stopped at {MAX_TYPES} distinct pointers into the type region in "
                  f"{scans_capped} data ranges; the pointers past that cap were not checked")
@@ -809,14 +823,15 @@ def _extra_candidates(image: MemoryImage, tctx: TypeContext, md: ModuleData, opt
                     break
                 if extra % _CANDIDATE_STEP == 0:
                     ctx.check()
-                if addr not in found:
-                    costly(addr)
-                    if valid_descriptor(tctx, addr) is not None:
-                        found.add(addr)
+                if addr not in found and costly(addr) and valid_descriptor(tctx, addr) is not None:
+                    found.add(addr)
         except AnalysisCancelled:
             raise
         except Exception as exc:  # caller-supplied roots are an optional extra
             ctx.warn(f"extra type references could not be read: {exc}")
+    if unchecked:
+        ctx.warn(f"the data pointer and code reference check stopped after its member budget of {budget}; "
+                 f"at least {unchecked} candidates were not checked")
     return sorted(found)
 
 
