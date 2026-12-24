@@ -101,7 +101,7 @@ Annotate Source Lines (All Functions), Remove [go-recover] Comments and
 Export Metadata also report in a message box what they did (how many
 comments, or what was exported). When a function has more line changes than
 the per-function cap (see Limitations), Annotate Source Lines says so, and
-the All Functions command counts the functions that reached the cap.
+the All Functions command reports how many functions reached it.
 
 ## Settings
 
@@ -161,7 +161,7 @@ chained fixups are applied; `arch="arm64"` picks a fat Mach-O slice).
   replaced (for example garble's hashed names) stay obfuscated.
 - Function signatures (parameter and result types) and local variable names
   are not set.
-- The work on crafted files is capped: at most 4096 line comments per
+- The work is capped: at most 4096 line comments per
   function, the `maxTypes` setting, at most 300,000 typed data variables per
   command, and at most 2 GiB of file-backed segment data per view (further
   segments are skipped with a log message).
