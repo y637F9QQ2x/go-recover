@@ -74,36 +74,36 @@ Ninja build 10601 or later with Python 3 and no other packages.
 | `Plugins > Go Metadata Recovery > Annotate Source Lines (All Functions)` | The same for every function that starts at a Go function entry (asks first, with the number of functions). |
 | `Plugins > Go Metadata Recovery > Remove [go-recover] Comments` | Removes every `[go-recover]` comment line (asks first; other comment text stays). |
 
-Notes:
+Each command decodes only what it needs. The report of Recover Types says
+"not decoded by this command" for the functions (with the count the pclntab
+lists) instead of showing zero; Recover Functions does the same for types.
 
-- Each command decodes only what it needs. The report of Recover Types says
-  "not decoded by this command" for the functions (with the count the pclntab
-  lists) instead of showing zero; Recover Functions does the same for types.
-- Every command runs as a background task with progress and Cancel (also
-  Annotate Source Lines on one function, which does not read the view again
-  when the pclntab is already known). Cancelling while changes are applied
-  undoes all changes of that run.
-  All changes of one command are a single undo step. While one command runs on a view, another
-  one on the same view is refused with a message (nothing runs twice).
-- After a recovery command, the analysis is kept for the session, so Annotate
-  Source Lines, Show Build Info and Export do not search the view again.
-  Export decodes what the kept analysis lacks (for example the source
-  positions after a run with `entryComments` off) and follows the
-  `maxTypes` and `scanTypes` settings.
-  Annotate Source Lines also works in a later session: it re-reads the
-  pclntab where the stored metadata says it is.
-- Annotate Source Lines needs a function that starts exactly at a Go function
-  entry (Recover Functions creates them). At most 4096 line changes are
-  annotated per function; the command says so when a function has more.
-- When nothing is found (not a Go binary, no pclntab, or no moduledata for
-  Recover Types while type recovery is on) a message box says so, also when
-  the report is switched off.
-- Annotate Source Lines (All Functions), Remove [go-recover] Comments and
-  Export Metadata say in a message box what they did (how many comments, or
-  what was exported; the annotation also says how many functions hit the
-  4096 line cap).
+Every command runs as a background task with progress and Cancel, Annotate
+Source Lines on one function included (it does not read the view again when
+the pclntab is already known). All changes of one command are a single undo
+step, and cancelling while changes are applied undoes all changes of that
+run. While one command runs on a view, another one on the same view is
+refused with a message.
 
-Settings:
+After a recovery command, the analysis is kept for the session, so Annotate
+Source Lines, Show Build Info and Export do not search the view again.
+Export decodes what the kept analysis lacks (for example the source
+positions after a run with `entryComments` off) and follows the
+`maxTypes` and `scanTypes` settings. Annotate Source Lines also works in a
+later session: it re-reads the pclntab where the stored metadata says it is.
+It needs a function that starts exactly at a Go function entry (Recover
+Functions creates them).
+
+A message box says when a command finds nothing to work on: a binary that is
+not Go, a missing pclntab, or, for Recover Types while type recovery is on, a
+missing moduledata. It appears even when the report is switched off.
+Annotate Source Lines (All Functions), Remove [go-recover] Comments and
+Export Metadata also report in a message box what they did (how many
+comments, or what was exported). When a function has more line changes than
+the per-function cap (see Limitations), Annotate Source Lines says so, and
+the All Functions command counts the functions that reached the cap.
+
+## Settings
 
 | Setting | Title | Default | Meaning |
 |---|---|---|---|
@@ -119,7 +119,7 @@ Settings:
 | `go_recover.showReport` | Show report | true | Show a Markdown report after recovery. |
 | `go_recover.autoRun` | Run automatically | false | Run Recover All when the initial analysis of a newly opened Go binary finishes (views recovered before are skipped). |
 
-### Scripting
+## Scripting
 
 Recovery stores a summary in the view metadata under `go_recover.state`:
 
@@ -161,10 +161,10 @@ chained fixups are applied; `arch="arm64"` picks a fat Mach-O slice).
   replaced (for example garble's hashed names) stay obfuscated.
 - Function signatures (parameter and result types) and local variable names
   are not set.
-- The work is bounded so that crafted files cannot stall Binary Ninja: at
-  most 4096 line comments per function, the `maxTypes` setting, at most
-  300,000 typed data variables per command, and at most 2 GiB of file-backed
-  segment data per view (further segments are skipped with a log message).
+- The work on crafted files is capped: at most 4096 line comments per
+  function, the `maxTypes` setting, at most 300,000 typed data variables per
+  command, and at most 2 GiB of file-backed segment data per view (further
+  segments are skipped with a log message).
 - At most 20,000 struct types are defined per command; a struct with more
   than 4096 fields or larger than 64 MiB, an empty struct, a struct whose
   fields overlap or a struct that contains itself by value is not defined.
