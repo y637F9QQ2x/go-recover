@@ -66,7 +66,7 @@ def test_sanitize_symbol():
     assert sanitize_symbol("a\nb\x00c\x7f") == "a\\x0ab\\x00c\\x7f"
     assert sanitize_symbol("evil\N{RIGHT-TO-LEFT OVERRIDE}txt.exe") == "evil\\u202etxt.exe"  # right-to-left override
     assert sanitize_symbol("zero\N{ZERO WIDTH SPACE}width\N{ZERO WIDTH NO-BREAK SPACE}") == "zero\\u200bwidth\\ufeff"
-    assert sanitize_symbol("café 世界") == "café 世界"
+    assert sanitize_symbol("café \u4e16\u754c") == "café \u4e16\u754c"
     assert sanitize_symbol("x" * 50, 10) == "xxxxxxx..." and sanitize_symbol("abcdef", 2) == "..."
     assert len(sanitize_symbol("y" * 10000)) == 4096
 
