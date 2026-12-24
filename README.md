@@ -91,8 +91,8 @@ Export decodes what the kept analysis lacks (for example the source
 positions after a run with `entryComments` off) and follows the
 `maxTypes` and `scanTypes` settings. Annotate Source Lines also works in a
 later session: it re-reads the pclntab where the stored metadata says it is.
-It needs a function that starts exactly at a Go function entry (Recover
-Functions creates them).
+Annotate Source Lines needs a function that starts exactly at a Go function
+entry (Recover Functions creates them).
 
 A message box says when a command finds nothing to work on: a binary that is
 not Go, a missing pclntab, or, for Recover Types while type recovery is on, a
